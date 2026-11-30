@@ -50,10 +50,11 @@ static const char * aoosp_prt_i2ccfg_flags[]      = { "itnb", "itnB", "itNb", "i
 // buffer aoosp_prt_str_buf[] for returning the string.
 // This means that only one such function can be used at a time.
 // For example this will not work: 
-//   printf("%s-%s", aoosp_prt_stat_rgbi(x), aoosp_prt_stat_said(x) ).
+//   printf("%s--%s", aoosp_prt_stat_rgbi(x), aoosp_prt_stat_said(x) ).
+// Must be rewritten to:
+//   printf("%s-", aouosp_prt_stat_state(s) ); printf("-%s", aoosp_prt_stat_flags(s) ).
 #define AOOSP_PRT_BUF_SIZE 48
 static char aoosp_prt_buf[AOOSP_PRT_BUF_SIZE];
-
 
 
 /*!

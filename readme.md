@@ -57,6 +57,12 @@ You can find them in the Arduino IDE via
   (is flagged in STAT) whose trap bit is set (in SETUP), then the error
   is handled by switching to SLEEP state. This switches off the PWMs. 
 
+- **aoosp_p4err** ([source](examples/aoosp_error))  
+  This demo shows how the p4err telegrams (`p4errbidir`, `p4errloop`) behave. In a 
+  nutshell: these telegrams ping all nodes in a chain, the first one that is in 
+  error responds. If none is in error, the last node responds with an ok. These
+  telegrams use the serial cast mechanism.
+
 - **aoosp_group** ([source](examples/aoosp_group))  
   This demo groups two SAIDs, then sends PWM commands to that group.
   One command to switch the group to red, one command to switch the 
@@ -93,11 +99,11 @@ You can find them in the Arduino IDE via
   This demo shows the behavior of LOS (LED Open Short) status which is 
   obtained via the telegram `readledst[chn]`. 
   
-- **aoosp_adcled** ([source](examples/aoosp_adcled.ino))  
+- **aoosp_adcled** ([source](examples/aoosp_adcled))  
   This sketch uses the ADC inside the SAID to measure the forward voltage
   of the LEDs connected to it.
 
-- **aoosp_adcpot** ([source](examples/aoosp_adcpot.ino))  
+- **aoosp_adcpot** ([source](examples/aoosp_adcpot))  
   This sketch configures a SAID pin as ADC input (instead of driving an LED).
   Attached to this pad is a potentiometer to vary the voltage. The measured
   voltage is printed on Serial and mapped to a color (red to blue) of an
@@ -128,13 +134,14 @@ You can find them in the Arduino IDE via
   nodes like the RGBIs on SAIDbasic demo board. 
 
 - **aoosp_otp** ([source](examples/aoosp_otp))  
-  This demo reads and writes from/to the mirror of the OTP 
-  (one time programmable memory) of a SAID.
+  This demo reads and writes from/to the non-persistent mirror of the OTP 
+  (one time programmable memory) of a SAID. See `aoosp_otpburn.ino` for 
+  a persistent write.
   The _OTP password must be known and enabled_ or this example will not work.
 
 - **aoosp_otpburn** ([source](examples/aoosp_otpburn))  
   This demo burns a bit in the OTP (one time programmable memory) of a SAID.
-  The `demo aoosp_otp.ino` only writes in the non-persistent OTP mirror, this
+  The demo `aoosp_otp.ino` only writes in the non-persistent OTP mirror, this
   demo actually updates the OTP persistently.
   The _OTP password must be known and enabled_ or this example will not work.
   A lab power supply is needed.
@@ -152,27 +159,32 @@ This library contains 4 modules, see figure below (arrows indicate `#include`).
 
 ![Modules](extras/aoosp-modules.drawio.png)
 
-- **aoosp_crc** (`aoosp_crc.cpp` and `aoosp_crc.h`) is a small module that implements 
-  one function. It computes the OSP CRC checksum of a byte array. The module is stateless.
+- **aoosp_crc** ([`aoosp_crc.cpp`](src/aoosp_crc.cpp) and [`aoosp_crc.h`](src/aoosp_crc.h)) 
+  is a small module that implements one function. 
+  It computes the OSP CRC checksum of a byte array. The module is stateless.
   
-- **aoosp_prt** (`aoosp_prt.cpp` and `aoosp_prt.h`) is a slightly bigger module that implements 
+- **aoosp_prt** ([`aoosp_prt.cpp`](src/aoosp_prt.cpp) and [`aoosp_prt.h`](src/aoosp_prt.h)) 
+  is a slightly bigger module that implements 
   several functions to pretty print telegrams. It is normally not used in production code.
   It is extensively used by the logging feature of module `aoosp_send`.
 
-- **aoosp_send** (`aoosp_send.cpp` and `aoosp_send.h`) is the _core_ module of the library.
+- **aoosp_send** ([`aoosp_send.cpp`](src/aoosp_send.cpp) and [`aoosp_send.h`](src/aoosp_send.h)) 
+  is the _core_ module of the library.
   It contains functions that send commands and receive the responses if there is any.
   The module supports both RGBi's and SAIDs. Not all telegrams are implemented yet.
   The module is stateless, with one exception: it records if logging is enabled or disabled.
 
-- **aoosp_exec** (`aoosp_exec.cpp` and `aoosp_exec.h`) is contains higher level features, 
+- **aoosp_exec** ([`aoosp_exec.cpp`](src/aoosp_exec.cpp) and [`aoosp_exec.h`](src/aoosp_exec.h)) 
+  is contains higher level features, 
   which typically send multiple telegrams. A very prominent example is `aoosp_exec_resetinit()`
   which sends a RESET and INIT telegram, but auto detects if BiDir (terminator) or 
   Loop (cable) is configured. Other high level functions help in accesses I2C devices 
   connected to the SAID, or the OTP memory inside the SAID. Also stateless.
-   
-Each module has its own header file, but the library has an overarching header `aoosp.h`,
-which includes the module headers. It is suggested that users just include the overarching 
-header.
+
+- **aoosp** ([`aoosp.cpp`](src/aoosp.cpp) and [`aoosp.h`](src/aoosp.h)) 
+  Each module has its own header file, but the library has an overarching header `aoosp.h`,
+  which includes the module headers. It is suggested that users just include the overarching 
+  header. The `aoosp.cpp` implements one feature by itself: the SAID password store.
 
 
 ## API
@@ -187,9 +199,8 @@ The headers contain little documentation; for that see the module source files.
 
 - `aoosp_init()` not really needed (aoosp has no state to init), but added for forward compatibility.
 - `AOOSP_VERSION`  identifies the version of the library.
-
-The module also implements the rarely used store for the SAID password to enter test mode,
-see `aoosp_said_testpw_get()` and `aoosp_said_testpw_set(...)`.
+- The module also implements the rarely used store for the SAID password, which is needed to enter test mode,
+  see `aoosp_said_testpw_get()` and `aoosp_said_testpw_set(...)`.
 
 
 ### aoosp_crc
@@ -208,14 +219,20 @@ Contains several functions to print telegram fields more user friendly. Examples
 
 These functions are publicly accessible, but are intended for logging in this library.
 
-Warning: pretty print functions that return a `char *` all use the same global 
+**Warning**: pretty print functions that return a `char *` all use the same global 
 character buffer  for returning the string. This means that only _one_ such function 
 can be used at a time. For example this will _not_ work:
  
 ```
-  printf("%s-%s", aoosp_prt_stat_rgbi(x), aoosp_prt_stat_said(x) ); // ERROR: double prt
+  printf("%s--%s", aoosp_prt_stat_rgbi(x), aoosp_prt_stat_said(x) ); // ERROR: double prt
 ```
 
+Use this instead.
+
+```
+  printf("%s-", aoosp_prt_stat_rgbi(x) );
+  printf("-%s", aoosp_prt_stat_said(x) );
+```
 
 ### aoosp_send
 
@@ -253,20 +270,46 @@ Via `aoosp_loglevel_set(level)` and `aoosp_loglevel_get()` the log level can be 
 Some operations on OSP nodes require multiple telegrams.
 Some frequent ones have been abstracted in this module.
 
-- `aoosp_exec_resetinit()`            sends RESET and INIT telegrams, auto detecting BiDir or Loop.
+- `aoosp_exec_resetinit(...)`         sends RESET and INIT telegrams, auto detecting BiDir or Loop.
 - `aoosp_exec_resetinit_last()`       returns the address of the last node as determined by the last call to `aoosp_exec_resetinit()`.
-- `aoosp_exec_otpdump(...)`           reads the entire OTP (mirror) and prints details requested in flags.
+
+- `aoosp_exec_identify(...)`          sends an IDENTIFY telegram and sometimes an additional READOTP telegram to obtain the id of a node.
+
+- `aoosp_exec_otpdump(...)`           reads the entire OTP (mirror) and prints details requested in `AOOSP_OTPDUMP_XXX` flags.
 - `aoosp_exec_setotp(...)`            updates one byte in the OTP (mirror).
+
 - `aoosp_exec_i2cenable_get(...)`     reads the I2C_BRIDGE_EN bit in OTP (mirror).
 - `aoosp_exec_i2cenable_set(...)`     writes the I2C_BRIDGE_EN bit in OTP (mirror).
 - `aoosp_exec_i2cpower(...)`          checks if the SAID has an I2C bridge, if so, powers the I2C bus.
+
 - `aoosp_exec_syncpinenable_get(...)` reads the SYNC_PIN_EN bit from OTP (mirror).
 - `aoosp_exec_syncpinenable_set(...)` writes the SYNC_PIN_EN bit to OTP (mirror).
-- `aoosp_exec_i2cwrite8(...)`         writes to an I2C device connected to a SAID with I2C bridge.
-- `aoosp_exec_i2cread8(...)`          reads from an I2C device connected to a SAID with I2C bridge.
+
+
+- `aoosp_exec_skipchns_get(...)`      reads the SKIPCHNx bits from OTP (mirror).
+- `aoosp_exec_skipchns_set(...)`      writes the SKIPCHNx bits to OTP (mirror).
+
+- `aoosp_exec_i2cwrite8(...)`         writes to an I2C device (having registers with 8 bit addresses) connected to a SAID with I2C bridge.
+- `aoosp_exec_i2cread8(...)`          reads from an I2C device (having registers with 8 bit addresses) connected to a SAID with I2C bridge.
+- `aoosp_exec_i2cwrite12(...)`        writes to an I2C device (having registers with 12 bit addresses) connected to a SAID with I2C bridge.
+- `aoosp_exec_i2cread12(...)`         reads from an I2C device (having registers with 12 bit addresses) connected to a SAID with I2C bridge.
 
 
 ## Version history _aoosp_
+
+- **2026 November 30, 0.11.0**
+  - Added `aoosp_exec_identify()` to support identifying SAIDK; cleaned up `AOOSP_IDENTIFY_XXX` macros; some deprecated!
+  - Added telegrams `aoosp_send_p4errbidir()` and `aoosp_send_p4errloop()` with example `aoosp_p4err.ino`.
+  - Corrected macro naming `OAOSP_ADDR_ISMULTICAST` to `AOOSP_ADDR_ISMULTICAST`. Old name still available but deprecated.
+  - Introduced `AOOSP_TELE_MINSIZE` (and used it in `aoosp_send.cpp`).
+  - Switched to new result names (`aoresult_lnk_xxx` for `aoresult_spi_xxx`).
+  - Added check for temp!=0 in `aoosp_send_goactive_sr()`, `aoosp_send_setadc_sr()`, and `aoosp_send_settestpw_sr()`.
+  - Code refactoring in `aoosp_send.cpp`: added error checking in logging, telegram (head and CRC) construction centralized, clear out-params, common SR.
+  - Removed unnecessary typecast in `aoosp_send.cpp`: `(aoresult_t)lnk_result` to `lnk_result`. 
+  - Improved documentation of `aoosp_crc()`, improved example `aoosp_crc.ino`.
+  - Fixed example links, module architecture, and documentation issues in `readme.md`.
+  - Fixed documentation of `aoosp_ledst.ino`, `aoosp_otp.ino`, `aoosp_sync.ino`, `aoosp_template.ino`.
+  - Doc updates around I2C and INITBIDIR, INITLOOP, `aoosp_prt_stat_xxx`, `aoosp_prt_buf` usage, "construct, destruct and send" template.
 
 - **2026 April 29, 0.10.0**
   - Added `aoosp_send_setadc_sr()`; doc updates in `aoosp_send_setadc()`.
@@ -304,7 +347,7 @@ Some frequent ones have been abstracted in this module.
   - Added link towards training slides in `aoosp_otpburn.ino`.
   
 - **2025 March 3, 0.7.0**
-  - WARNING: AI constants AOOSP_I2CCFG_SPEED_XXX have been renamed to match new formula.
+  - WARNING: All constants `AOOSP_I2CCFG_SPEED_XXX` have been renamed to match new formula.
   - I2C speeds now conform datasheet (formula in `aoosp_prt_i2ccfg_speed()`, `aoosp_send.h`, introduced, `AOOSP_I2CCFG_SPEED_MIN` and `AOOSP_I2CCFG_SPEED_MAX`).
   
 - **2025 February 21, 0.6.0**

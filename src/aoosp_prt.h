@@ -22,7 +22,7 @@
 #define _AOOSP_PRT_H_
 
 
-#include <stdint.h>
+#include <stdint.h> // for uint8_t
 
 
 // Converts RGBi raw temperature to Celsius.
@@ -37,12 +37,12 @@ int          aoosp_prt_adcvdd(uint16_t adcdat);
 //  Converts an ADC mux input to a pin name of a SAID (like "B2")
 const char * aoosp_prt_adcmux(int adcdat);
 
-// Converts a node state to a string (example "ACTIVE").
-const char * aoosp_prt_stat_state(uint8_t stat);     
-// Converts an RGBi status byte to a string (example "SLEEP-oL-clou").
-const char * aoosp_prt_stat_rgbi(uint8_t stat);      
-// Converts an SAID status byte to a string (example "ACTIVE-tv-clou").
-const char * aoosp_prt_stat_said(uint8_t stat);      
+// Converts a node state to a string (example "active").
+const char * aoosp_prt_stat_state(uint8_t stat);
+// Converts an RGBi status byte to a string (example "sleep-oL-clou").
+const char * aoosp_prt_stat_rgbi(uint8_t stat);
+// Converts an SAID status byte to a string (example "active-tv-clou").
+const char * aoosp_prt_stat_said(uint8_t stat);
 // Converts a LED status byte to a string (eample Example "os-oS-Os").
 const char * aoosp_prt_ledst(uint8_t ledst);
 
@@ -52,27 +52,25 @@ const char * aoosp_prt_pwm_rgbi(uint16_t red, uint16_t green, uint16_t blue, uin
 const char * aoosp_prt_pwm_said(uint16_t red, uint16_t green, uint16_t blue); 
 
 // Converts a communication settings to a string for SIO1 (example "LVDS").
-const char * aoosp_prt_com_sio1(uint8_t com);        
+const char * aoosp_prt_com_sio1(uint8_t com);
 // Converts a communication settings to a string for SIO2 (example "LVDS").
-const char * aoosp_prt_com_sio2(uint8_t com);        
+const char * aoosp_prt_com_sio2(uint8_t com);
 // Converts an RGBi communication settings to a string (example "LVDS-LVDS").
-const char * aoosp_prt_com_rgbi(uint8_t com);        
+const char * aoosp_prt_com_rgbi(uint8_t com);
 // Converts an SAID communication settings to a string (example "LVDS-LOOP-LVDS").
-const char * aoosp_prt_com_said(uint8_t com);        
+const char * aoosp_prt_com_said(uint8_t com);
 
 // Converts an OSP setup byte to a string (example "pccT-clOU").
-const char * aoosp_prt_setup(uint8_t flags);         
+const char * aoosp_prt_setup(uint8_t flags);
 // Converts a byte array (like a telegram) to a string (example "A0 09 02 00 50 6D").
 const char * aoosp_prt_bytes(const void * buf, int size ); 
 // Converts a channel current setting to a string (example "rshd").
-const char * aoosp_prt_curchn(uint8_t flags);        
+const char * aoosp_prt_curchn(uint8_t flags);
 // Converts a SAID I2C configuration to a string (example "itnb").
-const char * aoosp_prt_i2ccfg(uint8_t flags);        
+const char * aoosp_prt_i2ccfg(uint8_t flags);
 // Converts a SAID I2C bus speed to bits/second.
 int          aoosp_prt_i2ccfg_speed(uint8_t speed);   
 
 
-
 #endif
-
 

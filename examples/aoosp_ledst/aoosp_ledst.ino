@@ -38,6 +38,14 @@ HARDWARE
 The demo is made for OSP32 with its OUT connected to its IN.
 In Arduino select board "ESP32S3 Dev Module".
 
+  +---------+          o---5V           o---ESP32S3.GPIO9
+  |         |      +---o-------S2_B1----o           +-----+
+  | SAID2 B1+------+   o---GND          o---IN1.B---+ RGB |
+  |       G1+-------------------------------IN1.G---+     |
+  | "IN"  R1+-------------------------------IN1.R---+"IN1"|
+  |         |                                       +-----+
+  +---------+
+
 At the back of the OSP32 board is a jumper. Its center pin S2_B1 is 
 SAID IN (S2) its B1 (blue of channel 1). By default, the jumper connects 
 S2_B1 to L2.1_B (aka IN1.B), that is RGB module L2.1 (aka IN1) its B channel. 

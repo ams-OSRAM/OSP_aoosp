@@ -35,7 +35,7 @@ The first RGB (L1.0 aka OUT0) will turn red.
 
 OUTPUT
 Welcome to aoosp_template.ino
-version: result 0.5.0 spi 1.0.1 osp 0.9.0
+version: result 0.6.0 spi 2.0.0 osp 0.10.0
 spi: init(MCU-B)
 osp: init
 done
@@ -43,7 +43,7 @@ done
 
 
 // Simple `result` checking
-#define CHECK() do { if(result!=0) Serial.printf("error %d\n",result); } while(0)
+#define CHECK() do { if(result!=0) Serial.printf("error %d/%s\n",result,aoresult_to_str(result)); } while(0)
 
 
 void setup() {
@@ -69,8 +69,13 @@ void loop() {
 }
 
 
+// uint8_t stat;
+// result= aoosp_send_readstat(0x001, &stat); CHECK();
+// Serial.printf("%d/%s\n",stat,aoosp_prt_stat_state(stat));
+
 // uint16_t last;
 // uint8_t temp;
 // uint8_t stat;
 // result= aoosp_send_reset(0x000); CHECK();
 // result= aoosp_send_initbidir(0x001,&last,&temp,&stat); CHECK(); // bidir is default, see aospi_dirmux_set_loop();
+

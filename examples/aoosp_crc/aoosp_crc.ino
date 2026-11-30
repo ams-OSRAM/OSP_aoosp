@@ -24,11 +24,12 @@
 
 /*
 DESCRIPTION
-This demo computes the CRC of a telegram (byte buffer).
-Once to compute the required CRC for sending a command.
-Once to check the CRC in an incoming response.
+This demo computes the CRC of a telegram (byte buffer) twice.
+The first time to compute the required CRC for sending a command.
+The second time to check the CRC of an incoming response; using the second 
+way as described in the notes of aoosp_crc().
 
-This is just a CRC example, no telegrams are send/received.
+This is just a CRC example, no telegrams are sent/received.
 
 HARDWARE
 The demo runs on the OSP32 board, no demo board needs to be attached.
@@ -40,20 +41,29 @@ Nothing to be seen, example only computes CRC.
 
 OUTPUT
 Welcome to aoosp_crc.ino
-buf A0 07 CF 00 FF 08 88 00 11 08 88 00=94 ERROR
-buf A0 06 07 00 00 00 40 AA=AA OK
+crc( A0 07 CF 00 FF 08 88 00 11 08 88[94]) = 94 OK
+crc( A0 07 CF 00 FF 08 88 00 11 08 88 94 ) = 00 OK
 */
 
 
 void check(const uint8_t * buf, int size) {
-  uint8_t crc = aoosp_crc(buf, size-1);
-  // Print buffer and CRC
-  Serial.printf("buf");
+  // Print buffer and CRC, dropping last byte
+  uint8_t crc1 = aoosp_crc(buf, size-1);
+  Serial.printf("crc(");
   for( int i=0; i<size-1; i++) Serial.printf(" %02X",buf[i]);
-  Serial.printf(" %02X=%02X",buf[size-1],crc);
-  // Result
-  int ok= buf[size-1] == crc;
-  Serial.printf(" %s\n", ok?"OK":"ERROR" );
+  Serial.printf("[%02X]) = %02X",buf[size-1],crc1);
+  int ok2= crc1==buf[size-1];
+  Serial.printf(" %s\n", ok2?"OK":"ERROR" );
+
+  // Print buffer and CRC
+  uint8_t crc2 = aoosp_crc(buf, size);
+  Serial.printf("crc(");
+  for( int i=0; i<size; i++) Serial.printf(" %02X",buf[i]);
+  Serial.printf(" ) = %02X",crc2);
+  int ok1= crc2==0;
+  Serial.printf(" %s\n", ok1?"OK":"ERROR" );
+
+  Serial.printf("\n");
 }
 
 
@@ -63,13 +73,14 @@ void setup() {
 }
 
 
-const uint8_t setpwmchn[] = { 0xA0, 0x07, 0xCF, 0x00, 0xFF, 0x08, 0x88, 0x00, 0x11, 0x08, 0x88, /*CRC placeholder*/ 0x00 };
-const uint8_t identify [] = { 0xA0, 0x06, 0x07, 0x00, 0x00, 0x00, 0x40, 0xAA };
+//const uint8_t tele_reset[]      = { 0xA0, 0x00, 0x00, 0x22 };
+//const uint8_t tele_identify []  = { 0xA0, 0x06, 0x07, 0x00, 0x00, 0x00, 0x40, 0xAA };
+const uint8_t tele_setpwmchn[]  = { 0xA0, 0x07, 0xCF, 0x00, 0xFF, 0x08, 0x88, 0x00, 0x11, 0x08, 0x88, 0x94 };
 
 
 void loop() {
-  check(setpwmchn, sizeof setpwmchn);
-  check(identify , sizeof identify );
-  Serial.printf("\n");
+//check(tele_reset    , sizeof(tele_reset)     );
+//check(tele_identify , sizeof(tele_identify)  );
+  check(tele_setpwmchn, sizeof(tele_setpwmchn) );
   delay(5000);
 }

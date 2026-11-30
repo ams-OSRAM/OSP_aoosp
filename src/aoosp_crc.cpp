@@ -1,6 +1,6 @@
 // aoosp_crc.cpp - computes CRC for OSP telegrams
 /*****************************************************************************
- * Copyright 2024 by ams OSRAM AG                                            *
+ * Copyright 2024-2026 by ams OSRAM AG                                       *
  * All rights are reserved.                                                  *
  *                                                                           *
  * IMPORTANT - PLEASE READ CAREFULLY BEFORE COPYING, INSTALLING OR USING     *
@@ -24,13 +24,22 @@
 
 
 /*!
-    @brief  Computes the OSP CRC for a sequence of bytes.
-    @param  buf
-            A pointer to a sequence of bytes.
-    @param  size
-            Number of bytes of buf to compute the CRC for.
-    @return The OSP CRC.
-    @note   Implemented via table lookup.
+  @brief  Computes the CRC for a sequence of bytes.
+  @param  buf
+          A pointer to a sequence of bytes.
+  @param  size
+          Number of bytes of buf to compute the CRC for.
+  @return The CRC.
+  @note   If a CRC needs to be computed for sending a telegram, fill buffer 
+          buf with the data to send, and set last byte (CRC to be) to an 
+          arbitrary value. Call aouosp_crc(buf, size-1) to compute the 
+          CRC, and then store it in the last byte of the buffer buf.
+  @note   There are two ways to check the CRC for a received telegram. 
+          Firstly, compute the CRC for the buffer excluding the last byte and 
+          check if it equals the last byte of the buffer.
+          Secondly, easier, compute the CRC for the entire buffer including 
+          the last (CRC) byte and check if it equals zero.
+  @note   Implemented via table lookup.
 */
 uint8_t aoosp_crc(const uint8_t * buf, int size) {
   static const uint8_t table[256] = { 

@@ -24,8 +24,8 @@
 
 /*
 DESCRIPTION
-This demo reads and writes from/to the mirror of the OTP 
-(one time programmable memory) of a SAID.
+This demo reads and writes from/to the non-persistent mirror of the OTP 
+(one time programmable memory) of a SAID. 
 Enable the OTP password (ask supplier) or this example will complain
   WARNING: ask ams-OSRAM for TESTPW and see aoosp_said_testpw_get() for how to set it
 Note that OTP writes access the OTP mirror in RAM, not the actual OTP ("ROM").

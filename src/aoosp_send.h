@@ -22,8 +22,8 @@
 #define _AOOSP_SEND_H_
 
 
-#include <stdint.h>
-#include <aoresult.h>
+#include <stdint.h>   // for uint8_t
+#include <aoresult.h> // for aoresult_t
 
 
 // === LOG ================================================
@@ -83,8 +83,9 @@
 
 #define AOOSP_ADDR_ISBROADCAST(addr)     ( (addr)==AOOSP_ADDR_BROADCAST )
 #define AOOSP_ADDR_ISUNICAST(addr)       ( AOOSP_ADDR_UNICASTMIN<=(addr) && (addr)<=AOOSP_ADDR_UNICASTMAX )
-#define OAOSP_ADDR_ISMULTICAST(addr)     ( AOOSP_ADDR_GROUP0<=(addr) && (addr)<=AOOSP_ADDR_GROUP14 )
-#define AOOSP_ADDR_ISOK(addr)            ( AOOSP_ADDR_ISBROADCAST(addr) || AOOSP_ADDR_ISUNICAST(addr) || OAOSP_ADDR_ISMULTICAST(addr) )
+#define AOOSP_ADDR_ISMULTICAST(addr)     ( AOOSP_ADDR_GROUP0<=(addr) && (addr)<=AOOSP_ADDR_GROUP14 )
+/**/#define OAOSP_ADDR_ISMULTICAST(addr) ( AOOSP_ADDR_ISMULTICAST(addr) ) // todo: remove deprecated def (with typo)
+#define AOOSP_ADDR_ISOK(addr)            ( AOOSP_ADDR_ISBROADCAST(addr) || AOOSP_ADDR_ISUNICAST(addr) || AOOSP_ADDR_ISMULTICAST(addr) )
 
 
 // === TELEGRAMS ==========================================
@@ -127,35 +128,40 @@ aoresult_t aoosp_send_godeepsleep(uint16_t addr);
 //  |3 3 2 2|2 2 2 2 2 2 2 2 1 1|1 1 1 1 1 1 1 1 0 0 0 0|0 0 0 0 0 0|
 //  |2 1 9 8|7 6 5 4 3 2 1 0 9 8|7 6 5 4 3 2 1 0 9 8 7 6|5 4 3 2 1 0|
 //  +---4---+--------10---------+----------12-----------+-----6-----+
-//  |devTYPE|    MANUfacturer   | PART identification   |  REVision |
+//  |  RSVD |  MANUfacturerid   |        PARTid         |  REVision |
 //  +-------+-------------------+-----------------------+-----------+
-#define AOOSP_IDENTIFY_PART_RGBI       0x000
-#define AOOSP_IDENTIFY_PART_SAID       0x001
-                                       
-#define AOOSP_IDENTIFY_MANU_AMSOSRAM   0x000
-                                       
-#define AOOSP_IDENTIFY_ID2TYPE(id)     (((id)>>28)&0x00F) // Device type
-#define AOOSP_IDENTIFY_ID2MANU(id)     (((id)>>18)&0x3FF) // Manufacturer code
-#define AOOSP_IDENTIFY_ID2PART(id)     (((id)>> 6)&0xFFF) // Part identification
-#define AOOSP_IDENTIFY_ID2REV(id)      (((id)>> 0)&0x03F) // Revision
-
-#define AOOSP_IDENTIFY_MANUPART_RGBI   0x000
-#define AOOSP_IDENTIFY_MANUPART_SAID   0x001
-
-#define AOOSP_IDENTIFY_ID2MANUPART(id) (((id)>> 6)&0x3FFFFF) // Manufacturer code
-
-#define AOOSP_IDENTIFY_IS_RGBI(id)     ( AOOSP_IDENTIFY_ID2MANUPART(id)==AOOSP_IDENTIFY_MANUPART_RGBI )
-#define AOOSP_IDENTIFY_IS_SAID(id)     ( AOOSP_IDENTIFY_ID2MANUPART(id)==AOOSP_IDENTIFY_MANUPART_SAID )
+// constants
+#define AOOSP_IDENTIFY_RSVD                     0b0000
+#define AOOSP_IDENTIFY_MANU_AMSOSRAM            0b0000000000
+#define AOOSP_IDENTIFY_PART_RGBI                0b000000000000
+#define AOOSP_IDENTIFY_PART_SAID                0b000000000001 // also SAIDK :-(
+#define AOOSP_IDENTIFY_PART_REVSAIDK            0b100000 // Revision for SAIDK as spoofed by aoosp_exec_identify()
+// unpackers     
+#define AOOSP_IDENTIFY_ID2RSVD(id)              (((id)>>28)&0x00F)     // Reserved bits
+#define AOOSP_IDENTIFY_ID2MANU(id)              (((id)>>18)&0x3FF)     // ManufacturerId
+#define AOOSP_IDENTIFY_ID2PART(id)              (((id)>> 6)&0xFFF)     // PartId
+#define AOOSP_IDENTIFY_ID2REV(id)               (((id)>> 0)&0x03F)     // Revision
+// packer
+#define AOOSP_IDENTIFY_2ID(rsvd,manu,part,rev) (((rsvd)&0x0F)<<28 | ((manu)&0x3FF)<<18 | ((part)&0xFFF)<<6 | ((rev)&0x03F))
+// test
+#define AOOSP_IDENTIFY_IS_RGBI(id)              ( AOOSP_IDENTIFY_ID2MANU(id)==AOOSP_IDENTIFY_MANU_AMSOSRAM && AOOSP_IDENTIFY_ID2PART(id)==AOOSP_IDENTIFY_PART_RGBI )
+#define AOOSP_IDENTIFY_IS_SAID(id)              ( AOOSP_IDENTIFY_ID2MANU(id)==AOOSP_IDENTIFY_MANU_AMSOSRAM && AOOSP_IDENTIFY_ID2PART(id)==AOOSP_IDENTIFY_PART_SAID && AOOSP_IDENTIFY_ID2REV(id)<AOOSP_IDENTIFY_PART_REVSAIDK )
+#define AOOSP_IDENTIFY_IS_SAIDK(id)             ( AOOSP_IDENTIFY_ID2MANU(id)==AOOSP_IDENTIFY_MANU_AMSOSRAM && AOOSP_IDENTIFY_ID2PART(id)==AOOSP_IDENTIFY_PART_SAID && AOOSP_IDENTIFY_ID2REV(id)==AOOSP_IDENTIFY_PART_REVSAIDK ) // must use aoosp_exec_identify()
+// deprecated (todo: remove in future versions)
+#define AOOSP_IDENTIFY_ID2TYPE(id)              (((id)>>28)&0x00F) // use AOOSP_IDENTIFY_ID2RSVD instead
+#define AOOSP_IDENTIFY_ID2MANUPART(id)          (((id)>> 6)&0x3FFFFF ) // ManufacturerId+PartId
+#define AOOSP_IDENTIFY_MANUPART_RGBI            0x000
+#define AOOSP_IDENTIFY_MANUPART_SAID            0x001
 // Telegram 07 IDENTIFY - asks the addressed node to respond with its ID.
 aoresult_t aoosp_send_identify(uint16_t addr, uint32_t * id );
 
 
 // Telegram 08 P4ERRBIDIR - ping for error in BiDir mode (first device with error answers, otherwise forwards).
-/* Not yet implemented */
+aoresult_t aoosp_send_p4errbidir(uint16_t addr, uint16_t *raddr, uint8_t * temp, uint8_t * stat);
 
 
 // Telegram 09 P4ERRLOOP - ping for error in Loop mode (first device with error answers, otherwise forwards).
-/* Not yet implemented */
+aoresult_t aoosp_send_p4errloop(uint16_t addr, uint16_t *raddr, uint8_t * temp, uint8_t * stat);
 
 
 // Telegram 0A ASKTINFO - returns the aggregated max and min temperature across the daisy chain.

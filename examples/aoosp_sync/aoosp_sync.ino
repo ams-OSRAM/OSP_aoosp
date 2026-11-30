@@ -145,6 +145,10 @@ void demo_sync() {
     Serial.printf("SYNC via telegram\n");
     result= aoosp_send_sync(0x000); CHECK_RESULT("sync(000)");
   #endif
+  
+  // Note: After a SYNC, wait at least one PWM cycle before sending next SETPWMCHN.
+  // Otherwise, these "next" PWM settings might already be part of the current SYNC.
+  // Reason: the SYNC is effectuated not at reception, but when the PWM cycle of the channel starts.
 }
 
 

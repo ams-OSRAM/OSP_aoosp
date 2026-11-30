@@ -49,7 +49,7 @@ static uint16_t aoosp_exec_resetinit_last_;
             or other error code
     @note   Output parameters are undefined when an error is returned.
     @note   `last` and `loop` maybe NULL (avoids caller to allocate variable).
-            Node that `last` is also available via aoosp_exec_resetinit_last(),
+            Note that `last` is also available via aoosp_exec_resetinit_last(),
             and loop is available via aospi_dirmux_is_loop().
     @note   Controls the BiDir/Loop direction mux via aospi_dirmux_set_xxx.
     @note   First tries loop mode: sends RESET, sets dirmux to loop,
@@ -86,7 +86,7 @@ aoresult_t aoosp_exec_resetinit(uint16_t *last, int *loop) {
     if( loop ) *loop= 1;
     return result;
   }
-  if( result!=aoresult_spi_noclock ) return result;
+  if( result!=aoresult_lnk_nosignal ) return result;
 
   // Next, try RESET for INITBIDIR
   result= aoosp_send_reset(0x000);
@@ -102,7 +102,7 @@ aoresult_t aoosp_exec_resetinit(uint16_t *last, int *loop) {
     if( loop ) *loop= 0;
     return result;
   }
-  if( result!=aoresult_spi_noclock ) return result;
+  if( result!=aoresult_lnk_nosignal ) return result;
 
   return aoresult_sys_cabling;
 }
@@ -118,6 +118,48 @@ aoresult_t aoosp_exec_resetinit(uint16_t *last, int *loop) {
 */
 uint16_t aoosp_exec_resetinit_last() {
   return aoosp_exec_resetinit_last_;
+}
+
+
+/*!
+    @brief  Sends an IDENTIFY telegram and sometimes an additional READOTP 
+            telegram to obtain the id of a node.
+    @param  addr
+            The address to send the telegram to (unicast).
+    @param  id
+            Output parameter returning the id of the addressed node.
+    @return aoresult_ok      if all ok, otherwise an error code.
+            aoresult_sys_id  if rev bit is set (see below).
+            When returning aoresult_ok, the output parameter is set.
+    @note   The SAID (AS1163) and SAIDK (AS1163S) nodes report the same
+            id in response to the IDENTIFY telegram. This function 
+            sends a second (READOTP) telegram to distinguish between them.
+            It spoofs the REV field to indicate SAIDK.
+    @note   See  AOOSP_IDENTIFY_ID2XXX to get the components from the id.
+            See AOOSP_IDENTIFY_2ID to construct an ID from its components.
+    @note   There is a convenience macro to check for a specific part: e.g. 
+            AOOSP_IDENTIFY_IS_SAID(id) indicates if the node is a SAID.
+    @note   See also aoosp_exec_identify().
+*/
+aoresult_t aoosp_exec_identify(uint16_t addr, uint32_t * id) {
+  aoresult_t result= aoosp_send_identify(addr, id);
+  if( result!=aoresult_ok ) return result;
+
+  // Only SAID needs special handling: check if the node is a SAIDK
+  if( AOOSP_IDENTIFY_IS_SAID(*id)) {
+    // We need to distinguish between SAID and SAIDK (AS1163S) by reading OTP
+    uint8_t buf[8];
+    aoresult_t result = aoosp_send_readotp(addr,0x00,buf,8);
+    if( result!=aoresult_ok ) return result;
+
+    // Check the OTP location 03 bit 5
+    int saidk = (buf[0x03] & (1<<5)) != 0;
+
+    // Overwrite (in essence updating REV field)
+    if( saidk ) *id = AOOSP_IDENTIFY_2ID(AOOSP_IDENTIFY_RSVD, AOOSP_IDENTIFY_MANU_AMSOSRAM, AOOSP_IDENTIFY_PART_SAID, AOOSP_IDENTIFY_PART_REVSAIDK);
+  }
+
+  return aoresult_ok;
 }
 
 
@@ -152,7 +194,7 @@ Those bits are allocated to byte 0x1E (and tagged with a *).
     +-------------+-------------+-------------+-------------+-------------+-------------+-------------+-------------+
      Notes
      - Since SAIDK uses OTP[0E], moved EVK bits to OTP[1E]. 
-     - Bits 1E.6 .. 1F.0 are for EVK only - they help with topology map auto-detect.
+     - Bits 1E.6 .. 1E.0 are for EVK only - they help with topology map auto-detect.
      - STAR_START is moved and renamed to BRANCH_POINT. 
      - BRANCH_POINT marks the SAID as the one on the splitter board, so the point on the trunk where the branch starts
      - The first node _in_ the branch, the "branchstarter" has STAR_NET_EN set.
@@ -166,6 +208,8 @@ Those bits are allocated to byte 0x1E (and tagged with a *).
             The address of the OSP node to dump the OTP for (unicast).
     @param  flags
             Combination of AOOSP_OTPDUMP_XXX
+    @note   Disables logging (`aouosp_loglevel_set(aouosp_loglevel_none)`) 
+            during dump.
     @return aoresult_ok if all ok, otherwise an error code.
 */
 aoresult_t aoosp_exec_otpdump(uint16_t addr, int flags) {
@@ -305,11 +349,11 @@ aoresult_t aoosp_exec_setotp(uint16_t addr, uint8_t otpaddr, uint8_t ormask, uin
 
   // This code is complicated by resource management (implemented using a C style of try finally).
   // We set the password, but we _MUST_ undo that (otherwise this SAID garbles passing messages).
-  // The following flags indicate whether the password needs to unset.
-  // Unsetting is done in the handler that we goto on error.
+  // The following flag indicate whether the password needs to be unset.
+  // Unsetting is done in the "free_resources" handler that is run on every exit (hence to goto's for errors).
   int resource_pw=0;
 
-  // Set password for writing
+  // Set password for writing - using _sr variant to get an ack
   uint8_t temp, stat;
   result= aoosp_send_settestpw_sr(addr,aoosp_said_testpw_get(),&temp,&stat);
   if( result!=aoresult_ok ) goto free_resources;
@@ -333,6 +377,7 @@ aoresult_t aoosp_exec_setotp(uint16_t addr, uint8_t otpaddr, uint8_t ormask, uin
   // Clean up by freeing claimed resources (that is, unset password)
 free_resources:
   if( resource_pw ) {
+    // Using _sr variant to get an ack
     result= aoosp_send_settestpw_sr(addr,0,&temp,&stat);
     if( result!=aoresult_ok ) result= aoresult_osp_nosr;
   }
@@ -382,7 +427,7 @@ aoresult_t aoosp_exec_i2cenable_get(uint16_t addr, int * enable) {
             The mirror is initialized with the OTP content on power on reset.
             The mirror is not re-initialized by a RESET telegram.
     @note   When the OTP bit I2C_BRIDGE_EN is set, a SAID uses channel 2
-            as I2C bridge instead of RGB controller.
+            as I2C bridge instead of RGB driver.
     @note   In real products this function is not used: the I2C_BRIDGE_EN
             is flashed in the actual OTP at manufacturing time, not set in the 
             OTP mirror during runtime.
@@ -429,7 +474,7 @@ aoresult_t aoosp_exec_i2cpower(uint16_t addr) {
   if( !enable ) return aoresult_dev_noi2cbridge;
   
   // Power the bus
-  result = aoosp_send_setcurchn(addr, /*chan*/2, /*flags*/0, 4, 4, 4);
+  result = aoosp_send_setcurchn(addr, /*chan*/2, /*flags*/0, /*curr*/4, 4, 4);
   
   // Return result
   return result;
@@ -565,7 +610,7 @@ aoresult_t aoosp_exec_skipchns_set(uint16_t addr, int skipchns) {
     @param  count
             The number of bytes to write from the buffer (1, 2, 3, 4, or 6).
     @return aoresult_ok if all ok, otherwise an error code.
-    @note   See also (the notes of) aoosp_send_i2cwrite8.
+    @note   See also (the notes of) aoosp_send_i2cwrite8().
 */
 aoresult_t aoosp_exec_i2cwrite8(uint16_t addr, uint8_t daddr7, uint8_t raddr, const uint8_t *buf, uint8_t count) {
   // Send an I2C write telegram
@@ -603,7 +648,7 @@ aoresult_t aoosp_exec_i2cwrite8(uint16_t addr, uint8_t daddr7, uint8_t raddr, co
     @param  count
             The number of bytes to read (1..8).
     @return aoresult_ok if all ok, otherwise an error code.
-    @note   See also (the notes of) aoosp_send_i2cread8.
+    @note   See also (the notes of) aoosp_send_i2cread8().
 */
 // Reads count bytes into buf, from register raddr in i2c device daddr7, attached to node addr.
 aoresult_t aoosp_exec_i2cread8(uint16_t addr, uint8_t daddr7, uint8_t raddr, uint8_t *buf, uint8_t count) {
@@ -644,7 +689,7 @@ aoresult_t aoosp_exec_i2cread8(uint16_t addr, uint8_t daddr7, uint8_t raddr, uin
     @param  count
             The number of bytes to write from the buffer (1, 2, 3, or 5).
     @return aoresult_ok if all ok, otherwise an error code.
-    @note   See also (the notes of) aoosp_send_i2cwrite12.
+    @note   See also (the notes of) aoosp_send_i2cwrite12().
 */
 aoresult_t aoosp_exec_i2cwrite12(uint16_t addr, uint8_t daddr7, uint16_t raddr, const uint8_t *buf, uint8_t count) {
   // Send an I2C write telegram
@@ -682,7 +727,7 @@ aoresult_t aoosp_exec_i2cwrite12(uint16_t addr, uint8_t daddr7, uint16_t raddr, 
     @param  count
             The number of bytes to read (1..8).
     @return aoresult_ok if all ok, otherwise an error code.
-    @note   See also (the notes of) aoosp_send_i2cread12.
+    @note   See also (the notes of) aoosp_send_i2cread12().
 */
 // Reads count bytes into buf, from register raddr in i2c device daddr7, attached to node addr.
 aoresult_t aoosp_exec_i2cread12(uint16_t addr, uint8_t daddr7, uint16_t raddr, uint8_t *buf, uint8_t count) {

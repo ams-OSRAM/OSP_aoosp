@@ -28,8 +28,9 @@
 
 
 // Definition of a telegram
-#define AOOSP_TELE_MAXSIZE 12
-typedef struct aoosp_tele_s { uint8_t data[AOOSP_TELE_MAXSIZE]; uint8_t size; } aoosp_tele_t;
+#define AOOSP_TELE_MINSIZE (3+0+1) // header, no payload, crc
+#define AOOSP_TELE_MAXSIZE (3+8+1) // header, payload, crc
+typedef struct aoosp_tele_s { uint8_t data[AOOSP_TELE_MAXSIZE] = {}; uint8_t size = 0; } aoosp_tele_t;
 
 
 // Generic telegram field access macros
@@ -130,16 +131,16 @@ aoosp_loglevel_t aoosp_loglevel_get() {
 //
 // The second function destructs a (response) telegram, e.g. converts a byte array to (int) result fields
 //   static aoresult_t aoosp_des_xxx(aoosp_tele_t * tele, uintx_t * res0, uintx_t * res1, ... )
-//   - aoosp_tele_t * tele   (IN)  caller allocated, checked for correct telegram id, size and CRC
+//   - aoosp_tele_t * tele   (IN)  caller allocated, checked for correct preamble, telegram id, size/psi and CRC
 //
 //   - uintx_t * res0        (OUT) set to response field (telegram xxx specific response)
 //   - uintx_t * res1        (OUT) set to response field (telegram xxx specific response)
 //   - ...                   (OUT) ...
 //
-//   - returns aoresult_ok if all ok, or aoresult_osp_preamble, aoresult_osp_tid, aoresult_osp_size, aoresult_osp_crc, or aoresult_outargnull.
+//   - returns aoresult_ok if all ok, or aoresult_osp_preamble, aoresult_osp_tid, aoresult_osp_size, aoresult_osp_psi, aoresult_osp_crc, or aoresult_outargnull.
 //
 //
-// The third function is a helper.
+// The third function is a public API function, using the constructor and destructor.
 //   aoresult_t aoosp_send_xx(...)
 //   - has all payload arguments of aoosp_con_xxx, then has all result fields of aoosp_des_xxx
 //     in other words, all arguments of both functions with the exception of tele, respsize, tele
@@ -157,7 +158,7 @@ aoosp_loglevel_t aoosp_loglevel_get() {
 // accumulated result. All are initialized to "no error":
 //   aoresult_t result    = aoresult_ok;
 //   aoresult_t con_result= aoresult_ok;
-//   aoresult_t spi_result= aoresult_ok;
+//   aoresult_t lnk_result= aoresult_ok;
 //   aoresult_t des_result= aoresult_ok;
 //
 // Next, each step is executed conditionally: only if accumulated
@@ -167,11 +168,45 @@ aoosp_loglevel_t aoosp_loglevel_get() {
 //   if(     result==aoresult_ok ) con_result= aoosp_con_xxx(...);
 //   if( con_result!=aoresult_ok ) result=con_result;
 //
-//   if(     result==aoresult_ok ) spi_result= aospi_txrx(...);
-//   if( spi_result!=aoresult_ok ) result= spi_result;
+//   if(     result==aoresult_ok ) lnk_result= aospi_txrx(...);
+//   if( lnk_result!=aoresult_ok ) result= lnk_result;
 //
-//   if(     result==aoresult_ok ) des_result = aoosp_des_xxx(...)
+//   if(     result==aoresult_ok ) des_result= aoosp_des_xxx(...)
 //   if( des_result!=aoresult_ok ) result=des_result;
+
+
+// Each constructor fills the payload in the tele array, 
+// then calls this function to fill the header and the CRC.
+static void aoosp_con_head_crc(aoosp_tele_t * tele, uint16_t addr, uint8_t tid, uint8_t payloadsize) {
+  const uint8_t psi = SIZE2PSI(payloadsize);
+  tele->size = AOOSP_TELE_MINSIZE + payloadsize;
+
+  tele->data[0] = 0xA0 | BITS_SLICE(addr,6,10);
+  tele->data[1] = BITS_SLICE(addr,0,6)<<2 | BITS_SLICE(psi,1,3);
+  tele->data[2] = BITS_SLICE(psi,0,1)<<7 | tid;
+
+  tele->data[tele->size - 1] = aoosp_crc(tele->data, tele->size - 1);
+}
+
+
+// Each telegram with status request can use this destructor
+static aoresult_t aoosp_des_xxx_sr(aoosp_tele_t * tele, uint8_t tid, uint8_t * temp, uint8_t * stat) {
+  // Set constants
+  const uint8_t payloadsize = 2; // temp, stat 
+  // Check telegram consistency
+  if( tele==0 || temp==0 || stat==0              ) return aoresult_outargnull; else { *temp=0; *stat=0; }
+  if( tele->size!=AOOSP_TELE_MINSIZE+payloadsize ) return aoresult_osp_size;
+  if( TELEPSI(tele)!=SIZE2PSI(payloadsize)       ) return aoresult_osp_psi;
+  if( BITS_SLICE(tele->data[0],4,8)!=0xA         ) return aoresult_osp_preamble;
+  if( BITS_SLICE(tele->data[2],0,7)!=tid         ) return aoresult_osp_tid;
+  if( aoosp_crc(tele->data,tele->size)!=0        ) return aoresult_osp_crc;
+
+  // Get fields
+  *temp = tele->data[3];
+  *stat = tele->data[4];
+
+  return aoresult_ok;
+}
 
 
 // ==========================================================================
@@ -186,16 +221,10 @@ static aoresult_t aoosp_con_reset(aoosp_tele_t * tele, uint16_t addr) {
   // Set constants
   const uint8_t payloadsize = 0;
   const uint8_t tid = 0x00; // RESET
-  //if( respsize ) *respsize = 4+0;
+  //if( respsize ) *respsize = AOOSP_TELE_MINSIZE+0;
 
   // Build telegram
-  tele->size    = payloadsize+4;
-
-  tele->data[0] = 0xA0 | BITS_SLICE(addr,6,10);
-  tele->data[1] = BITS_SLICE(addr,0,6)<<2 | BITS_SLICE(SIZE2PSI(payloadsize),1,3);
-  tele->data[2] = BITS_SLICE(SIZE2PSI(payloadsize),0,1)<<7 | tid;
-
-  tele->data[3] = aoosp_crc( tele->data , tele->size - 1 );
+  aoosp_con_head_crc(tele, addr, tid, payloadsize);
 
   return aoresult_ok;
 }
@@ -220,13 +249,13 @@ aoresult_t aoosp_send_reset(uint16_t addr) {
   aoosp_tele_t tele;
   aoresult_t   result    = aoresult_ok;
   aoresult_t   con_result= aoresult_ok;
-  aoresult_t   spi_result= aoresult_ok;
+  aoresult_t   lnk_result= aoresult_ok;
 
   // Construct, send and optionally destruct
   if(     result==aoresult_ok ) con_result= aoosp_con_reset(&tele,addr);
   if( con_result!=aoresult_ok ) result=con_result;
-  if(     result==aoresult_ok ) spi_result= aospi_tx(tele.data,tele.size);
-  if( spi_result!=aoresult_ok ) result= spi_result;
+  if(     result==aoresult_ok ) lnk_result= aospi_tx(tele.data,tele.size);
+  if( lnk_result!=aoresult_ok ) result= lnk_result;
 
   // Log
   #if AOOSP_LOG_ENABLED
@@ -234,7 +263,7 @@ aoresult_t aoosp_send_reset(uint16_t addr) {
     Serial.printf("reset(0x%03X)",addr);
     if( aoosp_loglevel >= aoosp_loglevel_tele ) Serial.printf(" [tele %s]",aoosp_prt_bytes(tele.data,tele.size));
     if( con_result!=aoresult_ok ) Serial.printf(" [constructor ERROR %s]", aoresult_to_str(con_result) );
-      else if( spi_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str((aoresult_t)spi_result) );
+      else if( lnk_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str(lnk_result) );
     Serial.printf("\n");
   };
   #endif // AOOSP_LOG_ENABLED
@@ -255,16 +284,10 @@ static aoresult_t aoosp_con_clrerror(aoosp_tele_t * tele, uint16_t addr) {
   // Set constants
   const uint8_t payloadsize = 0;
   const uint8_t tid = 0x01; // CLRERROR
-  //if( respsize ) *respsize = 4+0;
+  //if( respsize ) *respsize = AOOSP_TELE_MINSIZE+0;
 
   // Build telegram
-  tele->size    = payloadsize+4;
-
-  tele->data[0] = 0xA0 | BITS_SLICE(addr,6,10);
-  tele->data[1] = BITS_SLICE(addr,0,6)<<2 | BITS_SLICE(SIZE2PSI(payloadsize),1,3);
-  tele->data[2] = BITS_SLICE(SIZE2PSI(payloadsize),0,1)<<7 | tid;
-
-  tele->data[3] = aoosp_crc( tele->data , tele->size - 1 );
+  aoosp_con_head_crc(tele, addr, tid, payloadsize);
 
   return aoresult_ok;
 }
@@ -285,13 +308,13 @@ aoresult_t aoosp_send_clrerror(uint16_t addr) {
   aoosp_tele_t tele;
   aoresult_t   result    = aoresult_ok;
   aoresult_t   con_result= aoresult_ok;
-  aoresult_t   spi_result= aoresult_ok;
+  aoresult_t   lnk_result= aoresult_ok;
 
   // Construct, send and optionally destruct
   if(     result==aoresult_ok ) con_result= aoosp_con_clrerror(&tele,addr);
   if( con_result!=aoresult_ok ) result=con_result;
-  if(     result==aoresult_ok ) spi_result= aospi_tx(tele.data,tele.size);
-  if( spi_result!=aoresult_ok ) result= spi_result;
+  if(     result==aoresult_ok ) lnk_result= aospi_tx(tele.data,tele.size);
+  if( lnk_result!=aoresult_ok ) result= lnk_result;
 
   // Log
   #if AOOSP_LOG_ENABLED
@@ -299,7 +322,7 @@ aoresult_t aoosp_send_clrerror(uint16_t addr) {
     Serial.printf("clrerror(0x%03X)",addr);
     if( aoosp_loglevel >= aoosp_loglevel_tele ) Serial.printf(" [tele %s]",aoosp_prt_bytes(tele.data,tele.size));
     if( con_result!=aoresult_ok ) Serial.printf(" [constructor ERROR %s]", aoresult_to_str(con_result) );
-      else if( spi_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str((aoresult_t)spi_result) );
+      else if( lnk_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str(lnk_result) );
     Serial.printf("\n");
   };
   #endif // AOOSP_LOG_ENABLED
@@ -320,16 +343,10 @@ static aoresult_t aoosp_con_initbidir(aoosp_tele_t * tele, uint16_t addr, uint8_
   // Set constants
   const uint8_t payloadsize = 0;
   const uint8_t tid = 0x02; // INITBIDIR
-  if( respsize ) *respsize = 4+2; // temp, stat
+  if( respsize ) *respsize = AOOSP_TELE_MINSIZE+2; // temp, stat
 
   // Build telegram
-  tele->size    = payloadsize+4;
-
-  tele->data[0] = 0xA0 | BITS_SLICE(addr,6,10);
-  tele->data[1] = BITS_SLICE(addr,0,6)<<2 | BITS_SLICE(SIZE2PSI(payloadsize),1,3);
-  tele->data[2] = BITS_SLICE(SIZE2PSI(payloadsize),0,1)<<7 | tid;
-
-  tele->data[3] = aoosp_crc( tele->data , tele->size - 1 );
+  aoosp_con_head_crc(tele, addr, tid, payloadsize);
 
   return aoresult_ok;
 }
@@ -339,12 +356,12 @@ static aoresult_t aoosp_des_initbidir(aoosp_tele_t * tele, uint16_t * last, uint
   // Set constants
   const uint8_t payloadsize = 2; // temp, stat
   // Check telegram consistency
-  if( tele==0 || last==0 || temp==0 || stat==0 ) return aoresult_outargnull;
-  if( tele->size!=4+payloadsize                ) return aoresult_osp_size;
-  if( TELEPSI(tele)!=SIZE2PSI(payloadsize)     ) return aoresult_osp_psi;
-  if( BITS_SLICE(tele->data[0],4,8)!=0xA       ) return aoresult_osp_preamble;
-  if( BITS_SLICE(tele->data[2],0,7)!=0x02      ) return aoresult_osp_tid;
-  if( aoosp_crc(tele->data,tele->size) != 0    ) return aoresult_osp_crc;
+  if( tele==0 || last==0 || temp==0 || stat==0   ) return aoresult_outargnull; else { *last=0; *temp=0; *stat=0; }
+  if( tele->size!=AOOSP_TELE_MINSIZE+payloadsize ) return aoresult_osp_size;
+  if( TELEPSI(tele)!=SIZE2PSI(payloadsize)       ) return aoresult_osp_psi;
+  if( BITS_SLICE(tele->data[0],4,8)!=0xA         ) return aoresult_osp_preamble;
+  if( BITS_SLICE(tele->data[2],0,7)!=0x02        ) return aoresult_osp_tid;
+  if( aoosp_crc(tele->data,tele->size) != 0      ) return aoresult_osp_crc;
 
   // Get fields
   *last = BITS_SLICE(tele->data[0],0,4)<<6 | BITS_SLICE(tele->data[1],2,8);
@@ -358,9 +375,13 @@ static aoresult_t aoosp_des_initbidir(aoosp_tele_t * tele, uint16_t * last, uint
 /*!
     @brief  Sends an INITBIDIR telegram and receives its response.
             This assigns an address to each node.
-            Also configures all nodes for BiDir - they send response backward.
+            Also configures all nodes for BiDir - they send responses backward.
     @param  addr
-            The address to send the telegram to, typically use 1 (serialcast).
+            This telegram is send to nodes that do not yet have an address;
+            such nodes assign the passed `addr` as their own address and then
+            forward `addr+1`.         
+            Typically, this telegram is sent after RESET (all nodes have their 
+            address reset), then this is sent with addr 001 (serialcast).
     @param  last
             Output parameter returning the address of 
             the last node - that is the chain length.
@@ -374,6 +395,9 @@ static aoresult_t aoosp_des_initbidir(aoosp_tele_t * tele, uint16_t * last, uint
             board, precede this call with a call to aospi_dirmux_set_bidir().
     @note   If there are branches, send INITBIDIR once for every branch,
             with the start address for that branch.
+    @note   For the exact behavior of INITBIDIR, especially in chains where
+            some nodes do and others do not have an address, refer to the OSP
+            protocol definition.
     @note   When logging enabled with aoosp_loglevel_set(), logs to Serial.
 */
 aoresult_t aoosp_send_initbidir(uint16_t addr, uint16_t * last, uint8_t * temp, uint8_t * stat) {
@@ -382,15 +406,15 @@ aoresult_t aoosp_send_initbidir(uint16_t addr, uint16_t * last, uint8_t * temp, 
   aoosp_tele_t  resp;
   aoresult_t    result    = aoresult_ok;
   aoresult_t    con_result= aoresult_ok;
-  aoresult_t    spi_result= aoresult_ok;
+  aoresult_t    lnk_result= aoresult_ok;
   aoresult_t    des_result= aoresult_ok;
 
   // Construct, send and optionally destruct
   if(     result==aoresult_ok ) con_result= aoosp_con_initbidir(&tele,addr,&resp.size);
   if( con_result!=aoresult_ok ) result=con_result;
-  if(     result==aoresult_ok ) spi_result= aospi_txrx(tele.data,tele.size,resp.data,resp.size);
-  if( spi_result!=aoresult_ok ) result= spi_result;
-  if(     result==aoresult_ok ) des_result = aoosp_des_initbidir(&resp, last, temp, stat);
+  if(     result==aoresult_ok ) lnk_result= aospi_txrx(tele.data,tele.size,resp.data,resp.size);
+  if( lnk_result!=aoresult_ok ) result= lnk_result;
+  if(     result==aoresult_ok ) des_result= aoosp_des_initbidir(&resp, last, temp, stat);
   if( des_result!=aoresult_ok ) result=des_result;
 
   // Log
@@ -399,13 +423,16 @@ aoresult_t aoosp_send_initbidir(uint16_t addr, uint16_t * last, uint8_t * temp, 
     Serial.printf("initbidir(0x%03X)",addr);
     if( aoosp_loglevel >= aoosp_loglevel_tele ) Serial.printf(" [tele %s]",aoosp_prt_bytes(tele.data,tele.size));
     if( con_result!=aoresult_ok ) Serial.printf(" [constructor ERROR %s]", aoresult_to_str(con_result) );
-      else if( spi_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str((aoresult_t)spi_result) );
+      else if( lnk_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str(lnk_result) );
       else if( des_result!=aoresult_ok ) Serial.printf(" [destructor ERROR %s]", aoresult_to_str(des_result) );
     Serial.printf(" ->" );
     if( aoosp_loglevel >= aoosp_loglevel_tele ) Serial.printf(" [resp %s]",aoosp_prt_bytes(resp.data,resp.size));
-    Serial.printf(" last=0x%03X=%d temp=0x%02X=%d stat=0x%02X=%s",  *last, *last,
+    if( result==aoresult_ok ) {
+      Serial.printf(" last=0x%03X=%d temp=0x%02X=%d stat=0x%02X=%s",  *last, *last,
       *temp, aoosp_prt_temp_said(*temp), *stat, aoosp_prt_stat_said(*stat) );
-    Serial.printf(" (%d, %s)\n",  aoosp_prt_temp_rgbi(*temp), aoosp_prt_stat_rgbi(*stat) );
+      Serial.printf(" (%d, %s)",  aoosp_prt_temp_rgbi(*temp), aoosp_prt_stat_rgbi(*stat) );
+    }
+    Serial.printf("\n");
   }
   #endif // AOOSP_LOG_ENABLED
 
@@ -425,16 +452,10 @@ static aoresult_t aoosp_con_initloop(aoosp_tele_t * tele, uint16_t addr, uint8_t
   // Set constants
   const uint8_t payloadsize = 0;
   const uint8_t tid = 0x03; // INITLOOP
-  if( respsize ) *respsize = 4+2; // temp, stat
+  if( respsize ) *respsize = AOOSP_TELE_MINSIZE+2; // temp, stat
 
   // Build telegram
-  tele->size    = payloadsize+4;
-
-  tele->data[0] = 0xA0 | BITS_SLICE(addr,6,10);
-  tele->data[1] = BITS_SLICE(addr,0,6)<<2 | BITS_SLICE(SIZE2PSI(payloadsize),1,3);
-  tele->data[2] = BITS_SLICE(SIZE2PSI(payloadsize),0,1)<<7 | tid;
-
-  tele->data[3] = aoosp_crc( tele->data , tele->size - 1 );
+  aoosp_con_head_crc(tele, addr, tid, payloadsize);
 
   return aoresult_ok;
 }
@@ -444,12 +465,12 @@ static aoresult_t aoosp_des_initloop(aoosp_tele_t * tele, uint16_t * last, uint8
   // Set constants
   const uint8_t payloadsize = 2; // temp, stat
   // Check telegram consistency
-  if( tele==0 || last==0 || temp==0 || stat==0 ) return aoresult_outargnull;
-  if( tele->size!=4+payloadsize                ) return aoresult_osp_size;
-  if( TELEPSI(tele)!=SIZE2PSI(payloadsize)     ) return aoresult_osp_psi;
-  if( BITS_SLICE(tele->data[0],4,8)!=0xA       ) return aoresult_osp_preamble;
-  if( BITS_SLICE(tele->data[2],0,7)!=0x03      ) return aoresult_osp_tid;
-  if( aoosp_crc(tele->data,tele->size) != 0    ) return aoresult_osp_crc;
+  if( tele==0 || last==0 || temp==0 || stat==0   ) return aoresult_outargnull; else { *last=0; *temp=0; *stat=0; }
+  if( tele->size!=AOOSP_TELE_MINSIZE+payloadsize ) return aoresult_osp_size;
+  if( TELEPSI(tele)!=SIZE2PSI(payloadsize)       ) return aoresult_osp_psi;
+  if( BITS_SLICE(tele->data[0],4,8)!=0xA         ) return aoresult_osp_preamble;
+  if( BITS_SLICE(tele->data[2],0,7)!=0x03        ) return aoresult_osp_tid;
+  if( aoosp_crc(tele->data,tele->size) != 0      ) return aoresult_osp_crc;
 
   // Get fields
   *temp = tele->data[3];
@@ -465,7 +486,11 @@ static aoresult_t aoosp_des_initloop(aoosp_tele_t * tele, uint16_t * last, uint8
             This assigns an address to each node.
             Also configures all nodes for Loop - they send response forward.
     @param  addr
-            The address to send the telegram to, typically use 1 (serialcast).
+            This telegram is send to nodes that do not yet have an address;
+            such nodes assign the passed `addr` as their own address and then
+            forward `addr+1`.         
+            Typically, this telegram is sent after RESET (all nodes have their 
+            address reset), then this is sent with addr 001 (serialcast).
     @param  last
             Output parameter returning the address of 
             the last node - that is the chain length.
@@ -477,6 +502,9 @@ static aoresult_t aoosp_des_initloop(aoosp_tele_t * tele, uint16_t * last, uint8
             When returning aoresult_ok, the output parameters are set.
     @note   Make sure the chain is wired as Loop; e.g. if you have the OSP32 
             board, precede this call with a call to aospi_dirmux_set_loop().
+    @note   For the exact behavior of INITBIDIR, especially in chains where
+            some nodes do and others do not have an address, refer to the OSP
+            protocol definition.
     @note   If there are branches, probably it is better to use INITBIDIR.
     @note   When logging enabled with aoosp_loglevel_set(), logs to Serial.
 */
@@ -486,15 +514,15 @@ aoresult_t aoosp_send_initloop(uint16_t addr, uint16_t * last, uint8_t * temp, u
   aoosp_tele_t resp;
   aoresult_t   result    = aoresult_ok;
   aoresult_t   con_result= aoresult_ok;
-  aoresult_t   spi_result= aoresult_ok;
+  aoresult_t   lnk_result= aoresult_ok;
   aoresult_t   des_result= aoresult_ok;
 
   // Construct, send and optionally destruct
   if(     result==aoresult_ok ) con_result= aoosp_con_initloop(&tele,addr,&resp.size);
   if( con_result!=aoresult_ok ) result=con_result;
-  if(     result==aoresult_ok ) spi_result= aospi_txrx(tele.data,tele.size,resp.data,resp.size);
-  if( spi_result!=aoresult_ok ) result= spi_result;
-  if(     result==aoresult_ok ) des_result = aoosp_des_initloop(&resp, last, temp, stat);
+  if(     result==aoresult_ok ) lnk_result= aospi_txrx(tele.data,tele.size,resp.data,resp.size);
+  if( lnk_result!=aoresult_ok ) result= lnk_result;
+  if(     result==aoresult_ok ) des_result= aoosp_des_initloop(&resp, last, temp, stat);
   if( des_result!=aoresult_ok ) result=des_result;
 
   // Log
@@ -503,13 +531,16 @@ aoresult_t aoosp_send_initloop(uint16_t addr, uint16_t * last, uint8_t * temp, u
     Serial.printf("initloop(0x%03X)",addr);
     if( aoosp_loglevel >= aoosp_loglevel_tele ) Serial.printf(" [tele %s]",aoosp_prt_bytes(tele.data,tele.size));
     if( con_result!=aoresult_ok ) Serial.printf(" [constructor ERROR %s]", aoresult_to_str(con_result) );
-      else if( spi_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str((aoresult_t)spi_result) );
+      else if( lnk_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str(lnk_result) );
       else if( des_result!=aoresult_ok ) Serial.printf(" [destructor ERROR %s]", aoresult_to_str(des_result) );
     Serial.printf(" ->" );
     if( aoosp_loglevel >= aoosp_loglevel_tele ) Serial.printf(" [resp %s]",aoosp_prt_bytes(resp.data,resp.size));
-    Serial.printf(" last=0x%03X=%d temp=0x%02X=%d stat=0x%02X=%s",  *last, *last,
+    if( result==aoresult_ok ) {
+      Serial.printf(" last=0x%03X=%d temp=0x%02X=%d stat=0x%02X=%s",  *last, *last,
       *temp, aoosp_prt_temp_said(*temp), *stat, aoosp_prt_stat_said(*stat) );
-    Serial.printf(" (%d, %s)\n",  aoosp_prt_temp_rgbi(*temp), aoosp_prt_stat_rgbi(*stat) );
+      Serial.printf(" (%d, %s)",  aoosp_prt_temp_rgbi(*temp), aoosp_prt_stat_rgbi(*stat) );
+    }
+    Serial.printf("\n");
   }
   #endif // AOOSP_LOG_ENABLED
 
@@ -529,16 +560,10 @@ static aoresult_t aoosp_con_gosleep(aoosp_tele_t * tele, uint16_t addr) {
   // Set constants
   const uint8_t payloadsize = 0;
   const uint8_t tid = 0x04; // GOSLEEP
-  //if( respsize ) *respsize = 4+0;
+  //if( respsize ) *respsize = AOOSP_TELE_MINSIZE+0;
 
   // Build telegram
-  tele->size    = payloadsize+4;
-
-  tele->data[0] = 0xA0 | BITS_SLICE(addr,6,10);
-  tele->data[1] = BITS_SLICE(addr,0,6)<<2 | BITS_SLICE(SIZE2PSI(payloadsize),1,3);
-  tele->data[2] = BITS_SLICE(SIZE2PSI(payloadsize),0,1)<<7 | tid;
-
-  tele->data[3] = aoosp_crc( tele->data , tele->size - 1 );
+  aoosp_con_head_crc(tele, addr, tid, payloadsize);
 
   return aoresult_ok;
 }
@@ -559,13 +584,13 @@ aoresult_t aoosp_send_gosleep(uint16_t addr) {
   aoosp_tele_t tele;
   aoresult_t   result    = aoresult_ok;
   aoresult_t   con_result= aoresult_ok;
-  aoresult_t   spi_result= aoresult_ok;
+  aoresult_t   lnk_result= aoresult_ok;
 
   // Construct, send and optionally destruct
   if(     result==aoresult_ok ) con_result= aoosp_con_gosleep(&tele,addr);
   if( con_result!=aoresult_ok ) result=con_result;
-  if(     result==aoresult_ok ) spi_result= aospi_tx(tele.data,tele.size);
-  if( spi_result!=aoresult_ok ) result= spi_result;
+  if(     result==aoresult_ok ) lnk_result= aospi_tx(tele.data,tele.size);
+  if( lnk_result!=aoresult_ok ) result= lnk_result;
 
   // Log
   #if AOOSP_LOG_ENABLED
@@ -573,7 +598,7 @@ aoresult_t aoosp_send_gosleep(uint16_t addr) {
     Serial.printf("gosleep(0x%03X)",addr);
     if( aoosp_loglevel >= aoosp_loglevel_tele ) Serial.printf(" [tele %s]",aoosp_prt_bytes(tele.data,tele.size));
     if( con_result!=aoresult_ok ) Serial.printf(" [constructor ERROR %s]", aoresult_to_str(con_result) );
-      else if( spi_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str((aoresult_t)spi_result) );
+      else if( lnk_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str(lnk_result) );
     Serial.printf("\n");
   }
   #endif // AOOSP_LOG_ENABLED
@@ -594,16 +619,10 @@ static aoresult_t aoosp_con_goactive(aoosp_tele_t * tele, uint16_t addr) {
   // Set constants
   const uint8_t payloadsize = 0;
   const uint8_t tid = 0x05; // GOACTIVE
-  //if( respsize ) *respsize = 4+0;
+  //if( respsize ) *respsize = AOOSP_TELE_MINSIZE+0;
 
   // Build telegram
-  tele->size    = payloadsize+4;
-
-  tele->data[0] = 0xA0 | BITS_SLICE(addr,6,10);
-  tele->data[1] = BITS_SLICE(addr,0,6)<<2 | BITS_SLICE(SIZE2PSI(payloadsize),1,3);
-  tele->data[2] = BITS_SLICE(SIZE2PSI(payloadsize),0,1)<<7 | tid;
-
-  tele->data[3] = aoosp_crc( tele->data , tele->size - 1 );
+  aoosp_con_head_crc(tele, addr, tid, payloadsize);
 
   return aoresult_ok;
 }
@@ -624,13 +643,13 @@ aoresult_t aoosp_send_goactive(uint16_t addr) {
   aoosp_tele_t tele;
   aoresult_t   result    = aoresult_ok;
   aoresult_t   con_result= aoresult_ok;
-  aoresult_t   spi_result= aoresult_ok;
+  aoresult_t   lnk_result= aoresult_ok;
 
   // Construct, send and optionally destruct
   if(     result==aoresult_ok ) con_result= aoosp_con_goactive(&tele,addr);
   if( con_result!=aoresult_ok ) result=con_result;
-  if(     result==aoresult_ok ) spi_result= aospi_tx(tele.data,tele.size);
-  if( spi_result!=aoresult_ok ) result= spi_result;
+  if(     result==aoresult_ok ) lnk_result= aospi_tx(tele.data,tele.size);
+  if( lnk_result!=aoresult_ok ) result= lnk_result;
 
   // Log
   #if AOOSP_LOG_ENABLED
@@ -638,7 +657,7 @@ aoresult_t aoosp_send_goactive(uint16_t addr) {
     Serial.printf("goactive(0x%03X)",addr);
     if( aoosp_loglevel >= aoosp_loglevel_tele ) Serial.printf(" [tele %s]",aoosp_prt_bytes(tele.data,tele.size));
     if( con_result!=aoresult_ok ) Serial.printf(" [constructor ERROR %s]", aoresult_to_str(con_result) );
-      else if( spi_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str((aoresult_t)spi_result) );
+      else if( lnk_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str(lnk_result) );
     Serial.printf("\n");
   }
   #endif // AOOSP_LOG_ENABLED
@@ -659,16 +678,10 @@ static aoresult_t aoosp_con_godeepsleep(aoosp_tele_t * tele, uint16_t addr) {
   // Set constants
   const uint8_t payloadsize = 0;
   const uint8_t tid = 0x06; // GODEEPSLEEP
-  //if( respsize ) *respsize = 4+0;
+  //if( respsize ) *respsize = AOOSP_TELE_MINSIZE+0;
 
   // Build telegram
-  tele->size    = payloadsize+4;
-
-  tele->data[0] = 0xA0 | BITS_SLICE(addr,6,10);
-  tele->data[1] = BITS_SLICE(addr,0,6)<<2 | BITS_SLICE(SIZE2PSI(payloadsize),1,3);
-  tele->data[2] = BITS_SLICE(SIZE2PSI(payloadsize),0,1)<<7 | tid;
-
-  tele->data[3] = aoosp_crc( tele->data , tele->size - 1 );
+  aoosp_con_head_crc(tele, addr, tid, payloadsize);
 
   return aoresult_ok;
 }
@@ -689,13 +702,13 @@ aoresult_t aoosp_send_godeepsleep(uint16_t addr) {
   aoosp_tele_t tele;
   aoresult_t   result    = aoresult_ok;
   aoresult_t   con_result= aoresult_ok;
-  aoresult_t   spi_result= aoresult_ok;
+  aoresult_t   lnk_result= aoresult_ok;
 
   // Construct, send and optionally destruct
   if(     result==aoresult_ok ) con_result= aoosp_con_godeepsleep(&tele,addr);
   if( con_result!=aoresult_ok ) result=con_result;
-  if(     result==aoresult_ok ) spi_result= aospi_tx(tele.data,tele.size);
-  if( spi_result!=aoresult_ok ) result= spi_result;
+  if(     result==aoresult_ok ) lnk_result= aospi_tx(tele.data,tele.size);
+  if( lnk_result!=aoresult_ok ) result= lnk_result;
 
   // Log
   #if AOOSP_LOG_ENABLED
@@ -703,7 +716,7 @@ aoresult_t aoosp_send_godeepsleep(uint16_t addr) {
     Serial.printf("godeepsleep(0x%03X)",addr);
     if( aoosp_loglevel >= aoosp_loglevel_tele ) Serial.printf(" [tele %s]",aoosp_prt_bytes(tele.data,tele.size));
     if( con_result!=aoresult_ok ) Serial.printf(" [constructor ERROR %s]", aoresult_to_str(con_result) );
-      else if( spi_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str((aoresult_t)spi_result) );
+      else if( lnk_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str(lnk_result) );
     Serial.printf("\n");
   }
   #endif // AOOSP_LOG_ENABLED
@@ -724,16 +737,10 @@ static aoresult_t aoosp_con_identify(aoosp_tele_t * tele, uint16_t addr, uint8_t
   // Set constants
   const uint8_t payloadsize = 0;
   const uint8_t tid = 0x07; // IDENTIFY
-  if( respsize ) *respsize = 4+4; // id
+  if( respsize ) *respsize = AOOSP_TELE_MINSIZE+4; // id
 
   // Build telegram
-  tele->size    = payloadsize+4;
-
-  tele->data[0] = 0xA0 | BITS_SLICE(addr,6,10);
-  tele->data[1] = BITS_SLICE(addr,0,6)<<2 | BITS_SLICE(SIZE2PSI(payloadsize),1,3);
-  tele->data[2] = BITS_SLICE(SIZE2PSI(payloadsize),0,1)<<7 | tid;
-
-  tele->data[3] = aoosp_crc( tele->data , tele->size - 1 );
+  aoosp_con_head_crc(tele, addr, tid, payloadsize);
 
   return aoresult_ok;
 }
@@ -743,15 +750,19 @@ static aoresult_t aoosp_des_identify(aoosp_tele_t * tele, uint32_t * id) {
   // Set constants
   const uint8_t payloadsize = 4; // id (4 bytes)
   // Check telegram consistency
-  if( tele==0 || id==0                         ) return aoresult_outargnull;
-  if( tele->size!=4+payloadsize                ) return aoresult_osp_size;
-  if( TELEPSI(tele)!=SIZE2PSI(payloadsize)     ) return aoresult_osp_psi;
-  if( BITS_SLICE(tele->data[0],4,8)!=0xA       ) return aoresult_osp_preamble;
-  if( BITS_SLICE(tele->data[2],0,7)!=0x07      ) return aoresult_osp_tid;
-  if( aoosp_crc(tele->data,tele->size)!=0      ) return aoresult_osp_crc;
+  if( tele==0 || id==0                           ) return aoresult_outargnull; else { *id=0; }
+  if( tele->size!=AOOSP_TELE_MINSIZE+payloadsize ) return aoresult_osp_size;
+  if( TELEPSI(tele)!=SIZE2PSI(payloadsize)       ) return aoresult_osp_psi;
+  if( BITS_SLICE(tele->data[0],4,8)!=0xA         ) return aoresult_osp_preamble;
+  if( BITS_SLICE(tele->data[2],0,7)!=0x07        ) return aoresult_osp_tid;
+  if( aoosp_crc(tele->data,tele->size)!=0        ) return aoresult_osp_crc;
 
   // Get fields
   *id = (uint32_t)(tele->data[3])<<24 | (uint32_t)(tele->data[4])<<16 | (uint32_t)(tele->data[5])<<8 | (uint32_t)(tele->data[6]);
+
+  // Extra diagnostics - if these print, revise AOOSP_IDENTIFY_IS_XXX and aoosp_exec_identify()
+  if( AOOSP_IDENTIFY_ID2RSVD(*id) ) Serial.printf("WARNING: Reserved bits set in ID\n");
+  if( AOOSP_IDENTIFY_ID2PART(*id)==AOOSP_IDENTIFY_PART_SAID && AOOSP_IDENTIFY_ID2REV(*id)!=0 ) Serial.printf("WARNING: Unexpected revision for SAID part\n");
 
   return aoresult_ok;
 }
@@ -767,8 +778,16 @@ static aoresult_t aoosp_des_identify(aoosp_tele_t * tele, uint32_t * id) {
     @return aoresult_ok if all ok, otherwise an error code.
             When returning aoresult_ok, the output parameter is set.
     @note   See  AOOSP_IDENTIFY_ID2XXX to get the components from the id.
+            See AOOSP_IDENTIFY_2ID to construct an ID from its components.
     @note   There is a convenience macro to check for a specific part: e.g. 
             AOOSP_IDENTIFY_IS_SAID(id) indicates if the node is a SAID.
+    @note   The convenience macros rely on the RSVD field in the ID to be 0.
+            AOOSP_IDENTIFY_IS_SAIDK(id) only works in conjunction with 
+            aoosp_exec_identify() which spoofs the REV field for SAIDK nodes.
+    @note   If an ID is read which has the RSVD field non-zero, or the 
+            PART is SAID but REV is non-zero, this function prints a
+            warning to the Serial output.
+    @note   See also aoosp_exec_identify().
     @note   When logging enabled with aoosp_loglevel_set(), logs to Serial.
 */
 aoresult_t aoosp_send_identify(uint16_t addr, uint32_t * id) {
@@ -777,15 +796,15 @@ aoresult_t aoosp_send_identify(uint16_t addr, uint32_t * id) {
   aoosp_tele_t resp;
   aoresult_t   result    = aoresult_ok;
   aoresult_t   con_result= aoresult_ok;
-  aoresult_t   spi_result= aoresult_ok;
+  aoresult_t   lnk_result= aoresult_ok;
   aoresult_t   des_result= aoresult_ok;
 
   // Construct, send and optionally destruct
   if(     result==aoresult_ok ) con_result= aoosp_con_identify(&tele,addr,&resp.size);
   if( con_result!=aoresult_ok ) result=con_result;
-  if(     result==aoresult_ok ) spi_result= aospi_txrx(tele.data,tele.size,resp.data,resp.size);
-  if( spi_result!=aoresult_ok ) result= spi_result;
-  if(     result==aoresult_ok ) des_result = aoosp_des_identify(&resp, id);
+  if(     result==aoresult_ok ) lnk_result= aospi_txrx(tele.data,tele.size,resp.data,resp.size);
+  if( lnk_result!=aoresult_ok ) result= lnk_result;
+  if(     result==aoresult_ok ) des_result= aoosp_des_identify(&resp, id);
   if( des_result!=aoresult_ok ) result=des_result;
 
   // Log
@@ -794,11 +813,12 @@ aoresult_t aoosp_send_identify(uint16_t addr, uint32_t * id) {
     Serial.printf("identify(0x%03X)",addr);
     if( aoosp_loglevel >= aoosp_loglevel_tele ) Serial.printf(" [tele %s]",aoosp_prt_bytes(tele.data,tele.size));
     if( con_result!=aoresult_ok ) Serial.printf(" [constructor ERROR %s]", aoresult_to_str(con_result) );
-      else if( spi_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str((aoresult_t)spi_result) );
+      else if( lnk_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str(lnk_result) );
       else if( des_result!=aoresult_ok ) Serial.printf(" [destructor ERROR %s]", aoresult_to_str(des_result) );
     Serial.printf(" ->" );
     if( aoosp_loglevel >= aoosp_loglevel_tele ) Serial.printf(" [resp %s]",aoosp_prt_bytes(resp.data,resp.size));
-    Serial.printf(" id=0x%08lX\n",*id);
+    if( result==aoresult_ok ) Serial.printf(" id=0x%08lX",*id);
+    Serial.printf("\n");
   }
   #endif // AOOSP_LOG_ENABLED
 
@@ -808,7 +828,220 @@ aoresult_t aoosp_send_identify(uint16_t addr, uint32_t * id) {
 
 // ==========================================================================
 // Telegram 08 P4ERRBIDIR
+
+
+static aoresult_t aoosp_con_p4errbidir(aoosp_tele_t * tele, uint16_t addr, uint8_t * respsize) {
+  // Check input parameters
+  if( tele==0                ) return aoresult_outargnull;
+  if( !AOOSP_ADDR_ISOK(addr) ) return aoresult_osp_addr;
+
+  // Set constants
+  const uint8_t payloadsize = 0;
+  const uint8_t tid = 0x08; // P4ERRBIDIR
+  if( respsize ) *respsize = AOOSP_TELE_MINSIZE+2; // temp,stat
+
+  // Build telegram
+  aoosp_con_head_crc(tele, addr, tid, payloadsize);
+
+  return aoresult_ok;
+}
+
+
+static aoresult_t aoosp_des_p4errbidir(aoosp_tele_t * tele, uint16_t *raddr, uint8_t * temp, uint8_t * stat) {
+  // Set constants
+  const uint8_t payloadsize = 2; // temp, stat 
+  // Check telegram consistency
+  if( tele==0 || raddr==0 || temp==0 || stat==0  ) return aoresult_outargnull; else { *raddr=0; *temp=0; *stat=0; }
+  if( tele->size!=AOOSP_TELE_MINSIZE+payloadsize ) return aoresult_osp_size;
+  if( TELEPSI(tele)!=SIZE2PSI(payloadsize)       ) return aoresult_osp_psi;
+  if( BITS_SLICE(tele->data[0],4,8)!=0xA         ) return aoresult_osp_preamble;
+  if( BITS_SLICE(tele->data[2],0,7)!=0x08        ) return aoresult_osp_tid;
+  if( aoosp_crc(tele->data,tele->size)!=0        ) return aoresult_osp_crc;
+
+  // Get fields
+  *raddr= BITS_SLICE(tele->data[0],0,4)<<6 | BITS_SLICE(tele->data[1],2,8);
+  *temp = tele->data[3];
+  *stat = tele->data[4];
+
+  return aoresult_ok;
+}
+
+
+
+/*!
+    @brief  Sends an P4ERRBIDIR serial telegram.
+            The first node with an error responds. If no node has an error, 
+            the last one responds. In either case the response is with a 
+            temperature/status telegram.
+    @param  addr
+            The address to send the telegram to (unicast).
+            Only use the address of the first node of the chain. 
+            Using an address from a node in the middle of the chain might 
+            lead to unpredictable behavior.
+    @param  raddr
+            Output parameter returning the address of the responding node.
+    @param  temp
+            Output parameter returning the raw temperature of the responding node.
+    @param  stat
+            Output parameter returning the status of the responding node.
+    @return aoresult_ok if all ok, otherwise an error code.
+    @note   The response telegram contains the status register, so it can 
+            be decided if the response is from a node in error or from the 
+            last node.
+    @note   The source address is also in the response and will be output.
+            This identifies the address of the node in error.
+    @note   A node only reports an error if it is set in STATUS and its FSAVE
+            is enabled in SETUP.
+    @note   The response is send in reverse (BIDIR) direction.
+    @note   When logging enabled with aoosp_loglevel_set(), logs to Serial.
+*/
+aoresult_t aoosp_send_p4errbidir(uint16_t addr, uint16_t *raddr, uint8_t * temp, uint8_t * stat) {
+  // Telegram and result vars
+  aoosp_tele_t tele;
+  aoosp_tele_t resp;
+  aoresult_t   result    = aoresult_ok;
+  aoresult_t   con_result= aoresult_ok;
+  aoresult_t   lnk_result= aoresult_ok;
+  aoresult_t   des_result= aoresult_ok;
+
+  // Construct, send and optionally destruct
+  if(     result==aoresult_ok ) con_result= aoosp_con_p4errbidir(&tele,addr,&resp.size);
+  if( con_result!=aoresult_ok ) result=con_result;
+  if(     result==aoresult_ok ) lnk_result= aospi_txrx(tele.data,tele.size,resp.data,resp.size);
+  if( lnk_result!=aoresult_ok ) result= lnk_result;
+  if(     result==aoresult_ok ) des_result= aoosp_des_p4errbidir(&resp, raddr, temp, stat);
+  if( des_result!=aoresult_ok ) result=des_result;
+
+  // Log
+  #if AOOSP_LOG_ENABLED
+  if( aoosp_loglevel >= aoosp_loglevel_args ) {
+    Serial.printf("p4errbidir(0x%03X)",addr);
+    if( aoosp_loglevel >= aoosp_loglevel_tele ) Serial.printf(" [tele %s]",aoosp_prt_bytes(tele.data,tele.size));
+    if( con_result!=aoresult_ok ) Serial.printf(" [constructor ERROR %s]", aoresult_to_str(con_result) );
+      else if( lnk_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str(lnk_result) );
+      else if( des_result!=aoresult_ok ) Serial.printf(" [destructor ERROR %s]", aoresult_to_str(des_result) );
+    Serial.printf(" ->" );
+    if( aoosp_loglevel >= aoosp_loglevel_tele ) Serial.printf(" [resp %s]",aoosp_prt_bytes(resp.data,resp.size));
+    if( result==aoresult_ok ) {
+      Serial.printf(" raddr=0x%03X=%d temp=0x%02X=%d stat=0x%02X=%s",  *raddr, *raddr,
+      *temp, aoosp_prt_temp_said(*temp), *stat, aoosp_prt_stat_said(*stat) );
+      Serial.printf(" (%d, %s)",  aoosp_prt_temp_rgbi(*temp), aoosp_prt_stat_rgbi(*stat) );
+    }
+    Serial.printf("\n");
+  }
+  #endif // AOOSP_LOG_ENABLED
+
+  return result;
+}
+
+
+// ==========================================================================
 // Telegram 09 P4ERRLOOP
+
+
+static aoresult_t aoosp_con_p4errloop(aoosp_tele_t * tele, uint16_t addr, uint8_t * respsize) {
+  // Check input parameters
+  if( tele==0                ) return aoresult_outargnull;
+  if( !AOOSP_ADDR_ISOK(addr) ) return aoresult_osp_addr;
+
+  // Set constants
+  const uint8_t payloadsize = 0;
+  const uint8_t tid = 0x09; // P4ERRLOOP
+  if( respsize ) *respsize = AOOSP_TELE_MINSIZE+2; // temp,stat
+
+  // Build telegram
+  aoosp_con_head_crc(tele, addr, tid, payloadsize);
+
+  return aoresult_ok;
+}
+
+
+static aoresult_t aoosp_des_p4errloop(aoosp_tele_t * tele, uint16_t *raddr, uint8_t * temp, uint8_t * stat) {
+  // Set constants
+  const uint8_t payloadsize = 2; // temp, stat 
+  // Check telegram consistency
+  if( tele==0 || raddr==0 || temp==0 || stat==0  ) return aoresult_outargnull; else { *raddr=0; *temp=0; *stat=0; }
+  if( tele->size!=AOOSP_TELE_MINSIZE+payloadsize ) return aoresult_osp_size;
+  if( TELEPSI(tele)!=SIZE2PSI(payloadsize)       ) return aoresult_osp_psi;
+  if( BITS_SLICE(tele->data[0],4,8)!=0xA         ) return aoresult_osp_preamble;
+  if( BITS_SLICE(tele->data[2],0,7)!=0x09        ) return aoresult_osp_tid;
+  if( aoosp_crc(tele->data,tele->size)!=0        ) return aoresult_osp_crc;
+
+  // Get fields
+  *raddr= BITS_SLICE(tele->data[0],0,4)<<6 | BITS_SLICE(tele->data[1],2,8);
+  *temp = tele->data[3];
+  *stat = tele->data[4];
+
+  return aoresult_ok;
+}
+
+
+
+/*!
+    @brief  Sends an P4ERRLOOP serial telegram.
+            The first node with an error responds. If no node has an error, 
+            the last one responds. In either case the response is with a 
+            temperature/status telegram.
+    @param  addr
+            The address to send the telegram to (unicast).
+            Only use the address of the first node of the chain. 
+            Using an address from a node in the middle of the chain might 
+            lead to unpredictable behavior.
+    @param  raddr
+            Output parameter returning the address of the responding node.
+    @param  temp
+            Output parameter returning the raw temperature of the responding node.
+    @param  stat
+            Output parameter returning the status of the responding node.
+    @return aoresult_ok if all ok, otherwise an error code.
+    @note   The response telegram contains the status register, so it can 
+            be decided if the response is from a node in error or from the 
+            last node.
+    @note   The source address is also in the response and will be output.
+            This identifies the address of the node in error.
+    @note   A node only reports an error if it is set in STATUS and its FSAVE
+            is enabled in SETUP.
+    @note   The response is send in forward (LOOP) direction.
+    @note   When logging enabled with aoosp_loglevel_set(), logs to Serial.
+*/
+aoresult_t aoosp_send_p4errloop(uint16_t addr, uint16_t *raddr, uint8_t * temp, uint8_t * stat) {
+  // Telegram and result vars
+  aoosp_tele_t tele;
+  aoosp_tele_t resp;
+  aoresult_t   result    = aoresult_ok;
+  aoresult_t   con_result= aoresult_ok;
+  aoresult_t   lnk_result= aoresult_ok;
+  aoresult_t   des_result= aoresult_ok;
+
+  // Construct, send and optionally destruct
+  if(     result==aoresult_ok ) con_result= aoosp_con_p4errloop(&tele,addr,&resp.size);
+  if( con_result!=aoresult_ok ) result=con_result;
+  if(     result==aoresult_ok ) lnk_result= aospi_txrx(tele.data,tele.size,resp.data,resp.size);
+  if( lnk_result!=aoresult_ok ) result= lnk_result;
+  if(     result==aoresult_ok ) des_result= aoosp_des_p4errloop(&resp, raddr, temp, stat);
+  if( des_result!=aoresult_ok ) result=des_result;
+
+  // Log
+  #if AOOSP_LOG_ENABLED
+  if( aoosp_loglevel >= aoosp_loglevel_args ) {
+    Serial.printf("p4errloop(0x%03X)",addr);
+    if( aoosp_loglevel >= aoosp_loglevel_tele ) Serial.printf(" [tele %s]",aoosp_prt_bytes(tele.data,tele.size));
+    if( con_result!=aoresult_ok ) Serial.printf(" [constructor ERROR %s]", aoresult_to_str(con_result) );
+      else if( lnk_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str(lnk_result) );
+      else if( des_result!=aoresult_ok ) Serial.printf(" [destructor ERROR %s]", aoresult_to_str(des_result) );
+    Serial.printf(" ->" );
+    if( aoosp_loglevel >= aoosp_loglevel_tele ) Serial.printf(" [resp %s]",aoosp_prt_bytes(resp.data,resp.size));
+    if( result==aoresult_ok ) {
+      Serial.printf(" raddr=0x%03X=%d temp=0x%02X=%d stat=0x%02X=%s",  *raddr, *raddr,
+      *temp, aoosp_prt_temp_said(*temp), *stat, aoosp_prt_stat_said(*stat) );
+      Serial.printf(" (%d, %s)",  aoosp_prt_temp_rgbi(*temp), aoosp_prt_stat_rgbi(*stat) );
+    }
+    Serial.printf("\n");
+  }
+  #endif // AOOSP_LOG_ENABLED
+
+  return result;
+}
 
 
 // ==========================================================================
@@ -821,16 +1054,10 @@ static aoresult_t aoosp_con_asktinfo(aoosp_tele_t * tele, uint16_t addr, uint8_t
   // Set constants
   const uint8_t payloadsize = 0;
   const uint8_t tid = 0x0A; // ASKTINFO
-  if( respsize ) *respsize = 4+2; //  tmin, tmax
+  if( respsize ) *respsize = AOOSP_TELE_MINSIZE+2; //  tmin, tmax
 
   // Build telegram
-  tele->size    = payloadsize+4;
-
-  tele->data[0] = 0xA0 | BITS_SLICE(addr,6,10);
-  tele->data[1] = BITS_SLICE(addr,0,6)<<2 | BITS_SLICE(SIZE2PSI(payloadsize),1,3);
-  tele->data[2] = BITS_SLICE(SIZE2PSI(payloadsize),0,1)<<7 | tid;
-
-  tele->data[3] = aoosp_crc( tele->data , tele->size - 1 );
+  aoosp_con_head_crc(tele, addr, tid, payloadsize);
 
   return aoresult_ok;
 }
@@ -840,12 +1067,12 @@ static aoresult_t aoosp_des_asktinfo(aoosp_tele_t * tele, uint8_t * tmin, uint8_
   // Set constants
   const uint8_t payloadsize = 2; // tmin, tmax
   // Check telegram consistency
-  if( tele==0 || tmin==0 || tmax==0            ) return aoresult_outargnull;
-  if( tele->size!=4+payloadsize                ) return aoresult_osp_size;
-  if( TELEPSI(tele)!=SIZE2PSI(payloadsize)     ) return aoresult_osp_psi;
-  if( BITS_SLICE(tele->data[0],4,8)!=0xA       ) return aoresult_osp_preamble;
-  if( BITS_SLICE(tele->data[2],0,7)!=0x0A      ) return aoresult_osp_tid;
-  if( aoosp_crc(tele->data,tele->size)!=0      ) return aoresult_osp_crc;
+  if( tele==0 || tmin==0 || tmax==0              ) return aoresult_outargnull; else { *tmin=0; *tmax=0; }
+  if( tele->size!=AOOSP_TELE_MINSIZE+payloadsize ) return aoresult_osp_size;
+  if( TELEPSI(tele)!=SIZE2PSI(payloadsize)       ) return aoresult_osp_psi;
+  if( BITS_SLICE(tele->data[0],4,8)!=0xA         ) return aoresult_osp_preamble;
+  if( BITS_SLICE(tele->data[2],0,7)!=0x0A        ) return aoresult_osp_tid;
+  if( aoosp_crc(tele->data,tele->size)!=0        ) return aoresult_osp_crc;
 
   // Get fields
   *tmax= tele->data[3];
@@ -884,15 +1111,15 @@ aoresult_t aoosp_send_asktinfo(uint16_t addr, uint8_t * tmin, uint8_t * tmax) {
   aoosp_tele_t resp;
   aoresult_t   result    = aoresult_ok;
   aoresult_t   con_result= aoresult_ok;
-  aoresult_t   spi_result= aoresult_ok;
+  aoresult_t   lnk_result= aoresult_ok;
   aoresult_t   des_result= aoresult_ok;
 
   // Construct, send and optionally destruct
   if(     result==aoresult_ok ) con_result= aoosp_con_asktinfo(&tele,addr,&resp.size);
   if( con_result!=aoresult_ok ) result=con_result;
-  if(     result==aoresult_ok ) spi_result= aospi_txrx(tele.data,tele.size,resp.data,resp.size);
-  if( spi_result!=aoresult_ok ) result= spi_result;
-  if(     result==aoresult_ok ) des_result = aoosp_des_asktinfo(&resp, tmin, tmax);
+  if(     result==aoresult_ok ) lnk_result= aospi_txrx(tele.data,tele.size,resp.data,resp.size);
+  if( lnk_result!=aoresult_ok ) result= lnk_result;
+  if(     result==aoresult_ok ) des_result= aoosp_des_asktinfo(&resp, tmin, tmax);
   if( des_result!=aoresult_ok ) result=des_result;
 
   // Log
@@ -901,12 +1128,15 @@ aoresult_t aoosp_send_asktinfo(uint16_t addr, uint8_t * tmin, uint8_t * tmax) {
     Serial.printf("asktinfo(0x%03X)",addr);
     if( aoosp_loglevel >= aoosp_loglevel_tele ) Serial.printf(" [tele %s]",aoosp_prt_bytes(tele.data,tele.size));
     if( con_result!=aoresult_ok ) Serial.printf(" [constructor ERROR %s]", aoresult_to_str(con_result) );
-      else if( spi_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str((aoresult_t)spi_result) );
+      else if( lnk_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str(lnk_result) );
       else if( des_result!=aoresult_ok ) Serial.printf(" [destructor ERROR %s]", aoresult_to_str(des_result) );
     Serial.printf(" ->" );
     if( aoosp_loglevel >= aoosp_loglevel_tele ) Serial.printf(" [resp %s]",aoosp_prt_bytes(resp.data,resp.size));
-    Serial.printf(" tmin=0x%02X=%d tmax=0x%02X=%d", *tmin, aoosp_prt_temp_said(*tmin), *tmax, aoosp_prt_temp_said(*tmax) );
-    Serial.printf(" (%d, %d)\n", aoosp_prt_temp_rgbi(*tmin), aoosp_prt_temp_rgbi(*tmax) );
+    if( result==aoresult_ok ) {
+      Serial.printf(" tmin=0x%02X=%d tmax=0x%02X=%d", *tmin, aoosp_prt_temp_said(*tmin), *tmax, aoosp_prt_temp_said(*tmax) );
+      Serial.printf(" (%d, %d)", aoosp_prt_temp_rgbi(*tmin), aoosp_prt_temp_rgbi(*tmax) );
+    }
+    Serial.printf("\n");
   }
   #endif // AOOSP_LOG_ENABLED
 
@@ -926,19 +1156,12 @@ static aoresult_t aoosp_con_asktinfo_init(aoosp_tele_t * tele, uint16_t addr, ui
   // Set constants
   const uint8_t payloadsize = 2; // initial tmin and tmax
   const uint8_t tid = 0x0A; // ASKTINFO
-  if( respsize ) *respsize = 4+2; // tmin, tmax
+  if( respsize ) *respsize = AOOSP_TELE_MINSIZE+2; // tmin, tmax
 
   // Build telegram
-  tele->size    = payloadsize+4;
-
-  tele->data[0] = 0xA0 | BITS_SLICE(addr,6,10);
-  tele->data[1] = BITS_SLICE(addr,0,6)<<2 | BITS_SLICE(SIZE2PSI(payloadsize),1,3);
-  tele->data[2] = BITS_SLICE(SIZE2PSI(payloadsize),0,1)<<7 | tid;
-
   tele->data[3] = tmax;
   tele->data[4] = tmin;
-
-  tele->data[5] = aoosp_crc( tele->data , tele->size - 1 );
+  aoosp_con_head_crc(tele, addr, tid, payloadsize);
 
   return aoresult_ok;
 }
@@ -968,15 +1191,15 @@ aoresult_t aoosp_send_asktinfo_init(uint16_t addr, uint8_t * tmin, uint8_t * tma
   aoosp_tele_t resp;
   aoresult_t   result    = aoresult_ok;
   aoresult_t   con_result= aoresult_ok;
-  aoresult_t   spi_result= aoresult_ok;
+  aoresult_t   lnk_result= aoresult_ok;
   aoresult_t   des_result= aoresult_ok;
 
   // Construct, send and optionally destruct
   if(     result==aoresult_ok ) con_result= aoosp_con_asktinfo_init(&tele,addr,*tmin,*tmax,&resp.size);
   if( con_result!=aoresult_ok ) result=con_result;
-  if(     result==aoresult_ok ) spi_result= aospi_txrx(tele.data,tele.size,resp.data,resp.size);
-  if( spi_result!=aoresult_ok ) result= spi_result;
-  if(     result==aoresult_ok ) des_result = aoosp_des_asktinfo(&resp, tmin, tmax);
+  if(     result==aoresult_ok ) lnk_result= aospi_txrx(tele.data,tele.size,resp.data,resp.size);
+  if( lnk_result!=aoresult_ok ) result= lnk_result;
+  if(     result==aoresult_ok ) des_result= aoosp_des_asktinfo(&resp, tmin, tmax);
   if( des_result!=aoresult_ok ) result=des_result;
 
   // Log
@@ -985,12 +1208,15 @@ aoresult_t aoosp_send_asktinfo_init(uint16_t addr, uint8_t * tmin, uint8_t * tma
     Serial.printf("asktinfo_ex(0x%03X)",addr);
     if( aoosp_loglevel >= aoosp_loglevel_tele ) Serial.printf(" [tele %s]",aoosp_prt_bytes(tele.data,tele.size));
     if( con_result!=aoresult_ok ) Serial.printf(" [constructor ERROR %s]", aoresult_to_str(con_result) );
-      else if( spi_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str((aoresult_t)spi_result) );
+      else if( lnk_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str(lnk_result) );
       else if( des_result!=aoresult_ok ) Serial.printf(" [destructor ERROR %s]", aoresult_to_str(des_result) );
     Serial.printf(" ->" );
     if( aoosp_loglevel >= aoosp_loglevel_tele ) Serial.printf(" [resp %s]",aoosp_prt_bytes(resp.data,resp.size));
-    Serial.printf(" tmin=0x%02X=%d tmax=0x%02X=%d", *tmin, aoosp_prt_temp_said(*tmin), *tmax, aoosp_prt_temp_said(*tmax) );
-    Serial.printf(" (%d, %d)\n", aoosp_prt_temp_rgbi(*tmin), aoosp_prt_temp_rgbi(*tmax) );
+    if( result==aoresult_ok ) {
+      Serial.printf(" tmin=0x%02X=%d tmax=0x%02X=%d", *tmin, aoosp_prt_temp_said(*tmin), *tmax, aoosp_prt_temp_said(*tmax) );
+      Serial.printf(" (%d, %d)", aoosp_prt_temp_rgbi(*tmin), aoosp_prt_temp_rgbi(*tmax) );
+    }
+    Serial.printf("\n");
   }
   #endif // AOOSP_LOG_ENABLED
 
@@ -1014,16 +1240,10 @@ static aoresult_t aoosp_con_readmult(aoosp_tele_t * tele, uint16_t addr, uint8_t
   // Set constants
   const uint8_t payloadsize = 0;
   const uint8_t tid = 0x0C; // READMULT
-  if( respsize ) *respsize = 4+2; // groups
+  if( respsize ) *respsize = AOOSP_TELE_MINSIZE+2; // groups
 
   // Build telegram
-  tele->size    = payloadsize+4;
-
-  tele->data[0] = 0xA0 | BITS_SLICE(addr,6,10);
-  tele->data[1] = BITS_SLICE(addr,0,6)<<2 | BITS_SLICE(SIZE2PSI(payloadsize),1,3);
-  tele->data[2] = BITS_SLICE(SIZE2PSI(payloadsize),0,1)<<7 | tid;
-
-  tele->data[3] = aoosp_crc( tele->data , tele->size - 1 );
+  aoosp_con_head_crc(tele, addr, tid, payloadsize);
 
   return aoresult_ok;
 }
@@ -1033,12 +1253,12 @@ static aoresult_t aoosp_des_readmult(aoosp_tele_t * tele, uint16_t *groups ) {
   // Set constants
   const uint8_t payloadsize = 2; // groups hi, groups lo 
   // Check telegram consistency
-  if( tele==0 || groups==0                     ) return aoresult_outargnull;
-  if( tele->size!=4+payloadsize                ) return aoresult_osp_size;
-  if( TELEPSI(tele)!=SIZE2PSI(payloadsize)     ) return aoresult_osp_psi;
-  if( BITS_SLICE(tele->data[0],4,8)!=0xA       ) return aoresult_osp_preamble;
-  if( BITS_SLICE(tele->data[2],0,7)!=0x0C      ) return aoresult_osp_tid;
-  if( aoosp_crc(tele->data,tele->size)!=0      ) return aoresult_osp_crc;
+  if( tele==0 || groups==0                       ) return aoresult_outargnull; else { *groups=0; }
+  if( tele->size!=AOOSP_TELE_MINSIZE+payloadsize ) return aoresult_osp_size;
+  if( TELEPSI(tele)!=SIZE2PSI(payloadsize)       ) return aoresult_osp_psi;
+  if( BITS_SLICE(tele->data[0],4,8)!=0xA         ) return aoresult_osp_preamble;
+  if( BITS_SLICE(tele->data[2],0,7)!=0x0C        ) return aoresult_osp_tid;
+  if( aoosp_crc(tele->data,tele->size)!=0        ) return aoresult_osp_crc;
 
   // Get fields
   *groups= (tele->data[3] << 8) | (tele->data[4] << 0);
@@ -1066,15 +1286,15 @@ aoresult_t aoosp_send_readmult(uint16_t addr, uint16_t *groups ) {
   aoosp_tele_t resp;
   aoresult_t   result    = aoresult_ok;
   aoresult_t   con_result= aoresult_ok;
-  aoresult_t   spi_result= aoresult_ok;
+  aoresult_t   lnk_result= aoresult_ok;
   aoresult_t   des_result= aoresult_ok;
 
   // Construct, send and optionally destruct
   if(     result==aoresult_ok ) con_result= aoosp_con_readmult(&tele,addr,&resp.size);
   if( con_result!=aoresult_ok ) result=con_result;
-  if(     result==aoresult_ok ) spi_result= aospi_txrx(tele.data,tele.size,resp.data,resp.size);
-  if( spi_result!=aoresult_ok ) result= spi_result;
-  if(     result==aoresult_ok ) des_result = aoosp_des_readmult(&resp, groups);
+  if(     result==aoresult_ok ) lnk_result= aospi_txrx(tele.data,tele.size,resp.data,resp.size);
+  if( lnk_result!=aoresult_ok ) result= lnk_result;
+  if(     result==aoresult_ok ) des_result= aoosp_des_readmult(&resp, groups);
   if( des_result!=aoresult_ok ) result=des_result;
 
   // Log
@@ -1083,11 +1303,12 @@ aoresult_t aoosp_send_readmult(uint16_t addr, uint16_t *groups ) {
     Serial.printf("readmult(0x%03X)",addr);
     if( aoosp_loglevel >= aoosp_loglevel_tele ) Serial.printf(" [tele %s]",aoosp_prt_bytes(tele.data,tele.size));
     if( con_result!=aoresult_ok ) Serial.printf(" [constructor ERROR %s]", aoresult_to_str(con_result) );
-      else if( spi_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str((aoresult_t)spi_result) );
+      else if( lnk_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str(lnk_result) );
       else if( des_result!=aoresult_ok ) Serial.printf(" [destructor ERROR %s]", aoresult_to_str(des_result) );
     Serial.printf(" ->" );
     if( aoosp_loglevel >= aoosp_loglevel_tele ) Serial.printf(" [resp %s]",aoosp_prt_bytes(resp.data,resp.size));
-    Serial.printf(" groups=0x%04X\n", *groups );
+    if( result==aoresult_ok ) Serial.printf(" groups=0x%04X", *groups );
+    Serial.printf("\n");
   }
   #endif // AOOSP_LOG_ENABLED
 
@@ -1108,19 +1329,12 @@ static aoresult_t aoosp_con_setmult(aoosp_tele_t * tele, uint16_t addr, uint16_t
   // Set constants
   const uint8_t payloadsize = 2; // groups hi, groups lo
   const uint8_t tid = 0x0D; // SETMULT
-  //if( respsize ) *respsize = 4+0;
+  //if( respsize ) *respsize = AOOSP_TELE_MINSIZE+0;
 
   // Build telegram
-  tele->size    = payloadsize+4;
-
-  tele->data[0] = 0xA0 | BITS_SLICE(addr,6,10);
-  tele->data[1] = BITS_SLICE(addr,0,6)<<2 | BITS_SLICE(SIZE2PSI(payloadsize),1,3);
-  tele->data[2] = BITS_SLICE(SIZE2PSI(payloadsize),0,1)<<7 | tid;
-
   tele->data[3] = BITS_SLICE(groups,8,16);
   tele->data[4] = BITS_SLICE(groups,0,8);
-
-  tele->data[5] = aoosp_crc( tele->data , tele->size - 1 );
+  aoosp_con_head_crc(tele, addr, tid, payloadsize);
 
   return aoresult_ok;
 }
@@ -1142,13 +1356,13 @@ aoresult_t aoosp_send_setmult(uint16_t addr, uint16_t groups) {
   aoosp_tele_t tele;
   aoresult_t   result    = aoresult_ok;
   aoresult_t   con_result= aoresult_ok;
-  aoresult_t   spi_result= aoresult_ok;
+  aoresult_t   lnk_result= aoresult_ok;
 
   // Construct, send and optionally destruct
   if(     result==aoresult_ok ) con_result= aoosp_con_setmult(&tele, addr, groups);
   if( con_result!=aoresult_ok ) result=con_result;
-  if(     result==aoresult_ok ) spi_result= aospi_tx(tele.data,tele.size);
-  if( spi_result!=aoresult_ok ) result= spi_result;
+  if(     result==aoresult_ok ) lnk_result= aospi_tx(tele.data,tele.size);
+  if( lnk_result!=aoresult_ok ) result= lnk_result;
 
   // Log
   #if AOOSP_LOG_ENABLED
@@ -1156,7 +1370,7 @@ aoresult_t aoosp_send_setmult(uint16_t addr, uint16_t groups) {
     Serial.printf("setmult(0x%03X,0x%02X)",addr,groups);
     if( aoosp_loglevel >= aoosp_loglevel_tele ) Serial.printf(" [tele %s]",aoosp_prt_bytes(tele.data,tele.size));
     if( con_result!=aoresult_ok ) Serial.printf(" [constructor ERROR %s]", aoresult_to_str(con_result) );
-      else if( spi_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str((aoresult_t)spi_result) );
+      else if( lnk_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str(lnk_result) );
     Serial.printf("\n" );
   }
   #endif // AOOSP_LOG_ENABLED
@@ -1181,16 +1395,10 @@ static aoresult_t aoosp_con_sync(aoosp_tele_t * tele, uint16_t addr) {
   // Set constants
   const uint8_t payloadsize = 0;
   const uint8_t tid = 0x0F; // SYNC
-  //if( respsize ) *respsize = 4+0;
+  //if( respsize ) *respsize = AOOSP_TELE_MINSIZE+0;
 
   // Build telegram
-  tele->size    = payloadsize+4;
-
-  tele->data[0] = 0xA0 | BITS_SLICE(addr,6,10);
-  tele->data[1] = BITS_SLICE(addr,0,6)<<2 | BITS_SLICE(SIZE2PSI(payloadsize),1,3);
-  tele->data[2] = BITS_SLICE(SIZE2PSI(payloadsize),0,1)<<7 | tid;
-
-  tele->data[3] = aoosp_crc( tele->data , tele->size - 1 );
+  aoosp_con_head_crc(tele, addr, tid, payloadsize);
 
   return aoresult_ok;
 }
@@ -1210,13 +1418,13 @@ aoresult_t aoosp_send_sync(uint16_t addr) {
   aoosp_tele_t tele;
   aoresult_t   result    = aoresult_ok;
   aoresult_t   con_result= aoresult_ok;
-  aoresult_t   spi_result= aoresult_ok;
+  aoresult_t   lnk_result= aoresult_ok;
 
   // Construct, send and optionally destruct
   if(     result==aoresult_ok ) con_result= aoosp_con_sync(&tele,addr);
   if( con_result!=aoresult_ok ) result=con_result;
-  if(     result==aoresult_ok ) spi_result= aospi_tx(tele.data,tele.size);
-  if( spi_result!=aoresult_ok ) result= spi_result;
+  if(     result==aoresult_ok ) lnk_result= aospi_tx(tele.data,tele.size);
+  if( lnk_result!=aoresult_ok ) result= lnk_result;
 
   // Log
   #if AOOSP_LOG_ENABLED
@@ -1224,7 +1432,7 @@ aoresult_t aoosp_send_sync(uint16_t addr) {
     Serial.printf("sync(0x%03X)",addr);
     if( aoosp_loglevel >= aoosp_loglevel_tele ) Serial.printf(" [tele %s]",aoosp_prt_bytes(tele.data,tele.size));
     if( con_result!=aoresult_ok ) Serial.printf(" [constructor ERROR %s]", aoresult_to_str(con_result) );
-      else if( spi_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str((aoresult_t)spi_result) );
+      else if( lnk_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str(lnk_result) );
     Serial.printf("\n");
   };
   #endif // AOOSP_LOG_ENABLED
@@ -1249,16 +1457,10 @@ static aoresult_t aoosp_con_idle(aoosp_tele_t * tele, uint16_t addr) {
   // Set constants
   const uint8_t payloadsize = 0;
   const uint8_t tid = 0x11; // IDLE
-  //if( respsize ) *respsize = 4+0;
+  //if( respsize ) *respsize = AOOSP_TELE_MINSIZE+0;
 
   // Build telegram
-  tele->size    = payloadsize+4;
-
-  tele->data[0] = 0xA0 | BITS_SLICE(addr,6,10);
-  tele->data[1] = BITS_SLICE(addr,0,6)<<2 | BITS_SLICE(SIZE2PSI(payloadsize),1,3);
-  tele->data[2] = BITS_SLICE(SIZE2PSI(payloadsize),0,1)<<7 | tid;
-
-  tele->data[3] = aoosp_crc( tele->data , tele->size - 1 );
+  aoosp_con_head_crc(tele, addr, tid, payloadsize);
 
   return aoresult_ok;
 }
@@ -1285,13 +1487,13 @@ aoresult_t aoosp_send_idle(uint16_t addr) {
   aoosp_tele_t tele;
   aoresult_t   result    = aoresult_ok;
   aoresult_t   con_result= aoresult_ok;
-  aoresult_t   spi_result= aoresult_ok;
+  aoresult_t   lnk_result= aoresult_ok;
 
   // Construct, send and optionally destruct
   if(     result==aoresult_ok ) con_result= aoosp_con_idle(&tele,addr);
   if( con_result!=aoresult_ok ) result=con_result;
-  if(     result==aoresult_ok ) spi_result= aospi_tx(tele.data,tele.size);
-  if( spi_result!=aoresult_ok ) result= spi_result;
+  if(     result==aoresult_ok ) lnk_result= aospi_tx(tele.data,tele.size);
+  if( lnk_result!=aoresult_ok ) result= lnk_result;
 
   // Log
   #if AOOSP_LOG_ENABLED
@@ -1299,7 +1501,7 @@ aoresult_t aoosp_send_idle(uint16_t addr) {
     Serial.printf("idle(0x%03X)",addr);
     if( aoosp_loglevel >= aoosp_loglevel_tele ) Serial.printf(" [tele %s]",aoosp_prt_bytes(tele.data,tele.size));
     if( con_result!=aoresult_ok ) Serial.printf(" [constructor ERROR %s]", aoresult_to_str(con_result) );
-      else if( spi_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str((aoresult_t)spi_result) );
+      else if( lnk_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str(lnk_result) );
     Serial.printf("\n");
   }
   #endif // AOOSP_LOG_ENABLED
@@ -1320,16 +1522,10 @@ static aoresult_t aoosp_con_foundry(aoosp_tele_t * tele, uint16_t addr) {
   // Set constants
   const uint8_t payloadsize = 0;
   const uint8_t tid = 0x12; // FOUNDRY
-  //if( respsize ) *respsize = 4+0;
+  //if( respsize ) *respsize = AOOSP_TELE_MINSIZE+0;
 
   // Build telegram
-  tele->size    = payloadsize+4;
-
-  tele->data[0] = 0xA0 | BITS_SLICE(addr,6,10);
-  tele->data[1] = BITS_SLICE(addr,0,6)<<2 | BITS_SLICE(SIZE2PSI(payloadsize),1,3);
-  tele->data[2] = BITS_SLICE(SIZE2PSI(payloadsize),0,1)<<7 | tid;
-
-  tele->data[3] = aoosp_crc( tele->data , tele->size - 1 );
+  aoosp_con_head_crc(tele, addr, tid, payloadsize);
 
   return aoresult_ok;
 }
@@ -1348,13 +1544,13 @@ aoresult_t aoosp_send_foundry(uint16_t addr) {
   aoosp_tele_t tele;
   aoresult_t   result    = aoresult_ok;
   aoresult_t   con_result= aoresult_ok;
-  aoresult_t   spi_result= aoresult_ok;
+  aoresult_t   lnk_result= aoresult_ok;
 
   // Construct, send and optionally destruct
   if(     result==aoresult_ok ) con_result= aoosp_con_foundry(&tele,addr);
   if( con_result!=aoresult_ok ) result=con_result;
-  if(     result==aoresult_ok ) spi_result= aospi_tx(tele.data,tele.size);
-  if( spi_result!=aoresult_ok ) result= spi_result;
+  if(     result==aoresult_ok ) lnk_result= aospi_tx(tele.data,tele.size);
+  if( lnk_result!=aoresult_ok ) result= lnk_result;
 
   // Log
   #if AOOSP_LOG_ENABLED
@@ -1362,7 +1558,7 @@ aoresult_t aoosp_send_foundry(uint16_t addr) {
     Serial.printf("foundry(0x%03X)",addr);
     if( aoosp_loglevel >= aoosp_loglevel_tele ) Serial.printf(" [tele %s]",aoosp_prt_bytes(tele.data,tele.size));
     if( con_result!=aoresult_ok ) Serial.printf(" [constructor ERROR %s]", aoresult_to_str(con_result) );
-      else if( spi_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str((aoresult_t)spi_result) );
+      else if( lnk_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str(lnk_result) );
     Serial.printf("\n");
   }
   #endif // AOOSP_LOG_ENABLED
@@ -1383,16 +1579,10 @@ static aoresult_t aoosp_con_cust(aoosp_tele_t * tele, uint16_t addr) {
   // Set constants
   const uint8_t payloadsize = 0;
   const uint8_t tid = 0x13; // CUST
-  //if( respsize ) *respsize = 4+0;
+  //if( respsize ) *respsize = AOOSP_TELE_MINSIZE+0;
 
   // Build telegram
-  tele->size    = payloadsize+4;
-
-  tele->data[0] = 0xA0 | BITS_SLICE(addr,6,10);
-  tele->data[1] = BITS_SLICE(addr,0,6)<<2 | BITS_SLICE(SIZE2PSI(payloadsize),1,3);
-  tele->data[2] = BITS_SLICE(SIZE2PSI(payloadsize),0,1)<<7 | tid;
-
-  tele->data[3] = aoosp_crc( tele->data , tele->size - 1 );
+  aoosp_con_head_crc(tele, addr, tid, payloadsize);
 
   return aoresult_ok;
 }
@@ -1411,13 +1601,13 @@ aoresult_t aoosp_send_cust(uint16_t addr) {
   aoosp_tele_t tele;
   aoresult_t   result    = aoresult_ok;
   aoresult_t   con_result= aoresult_ok;
-  aoresult_t   spi_result= aoresult_ok;
+  aoresult_t   lnk_result= aoresult_ok;
 
   // Construct, send and optionally destruct
   if(     result==aoresult_ok ) con_result= aoosp_con_cust(&tele,addr);
   if( con_result!=aoresult_ok ) result=con_result;
-  if(     result==aoresult_ok ) spi_result= aospi_tx(tele.data,tele.size);
-  if( spi_result!=aoresult_ok ) result= spi_result;
+  if(     result==aoresult_ok ) lnk_result= aospi_tx(tele.data,tele.size);
+  if( lnk_result!=aoresult_ok ) result= lnk_result;
 
   // Log
   #if AOOSP_LOG_ENABLED
@@ -1425,7 +1615,7 @@ aoresult_t aoosp_send_cust(uint16_t addr) {
     Serial.printf("cust(0x%03X)",addr);
     if( aoosp_loglevel >= aoosp_loglevel_tele ) Serial.printf(" [tele %s]",aoosp_prt_bytes(tele.data,tele.size));
     if( con_result!=aoresult_ok ) Serial.printf(" [constructor ERROR %s]", aoresult_to_str(con_result) );
-      else if( spi_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str((aoresult_t)spi_result) );
+      else if( lnk_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str(lnk_result) );
     Serial.printf("\n");
   }
   #endif // AOOSP_LOG_ENABLED
@@ -1446,16 +1636,10 @@ static aoresult_t aoosp_con_burn(aoosp_tele_t * tele, uint16_t addr) {
   // Set constants
   const uint8_t payloadsize = 0;
   const uint8_t tid = 0x14; // BURN
-  //if( respsize ) *respsize = 4+0;
+  //if( respsize ) *respsize = AOOSP_TELE_MINSIZE+0;
 
   // Build telegram
-  tele->size    = payloadsize+4;
-
-  tele->data[0] = 0xA0 | BITS_SLICE(addr,6,10);
-  tele->data[1] = BITS_SLICE(addr,0,6)<<2 | BITS_SLICE(SIZE2PSI(payloadsize),1,3);
-  tele->data[2] = BITS_SLICE(SIZE2PSI(payloadsize),0,1)<<7 | tid;
-
-  tele->data[3] = aoosp_crc( tele->data , tele->size - 1 );
+  aoosp_con_head_crc(tele, addr, tid, payloadsize);
 
   return aoresult_ok;
 }
@@ -1490,13 +1674,13 @@ aoresult_t aoosp_send_burn(uint16_t addr) {
   aoosp_tele_t tele;
   aoresult_t   result    = aoresult_ok;
   aoresult_t   con_result= aoresult_ok;
-  aoresult_t   spi_result= aoresult_ok;
+  aoresult_t   lnk_result= aoresult_ok;
 
   // Construct, send and optionally destruct
   if(     result==aoresult_ok ) con_result= aoosp_con_burn(&tele,addr);
   if( con_result!=aoresult_ok ) result=con_result;
-  if(     result==aoresult_ok ) spi_result= aospi_tx(tele.data,tele.size);
-  if( spi_result!=aoresult_ok ) result= spi_result;
+  if(     result==aoresult_ok ) lnk_result= aospi_tx(tele.data,tele.size);
+  if( lnk_result!=aoresult_ok ) result= lnk_result;
 
   // Log
   #if AOOSP_LOG_ENABLED
@@ -1504,7 +1688,7 @@ aoresult_t aoosp_send_burn(uint16_t addr) {
     Serial.printf("burn(0x%03X)",addr);
     if( aoosp_loglevel >= aoosp_loglevel_tele ) Serial.printf(" [tele %s]",aoosp_prt_bytes(tele.data,tele.size));
     if( con_result!=aoresult_ok ) Serial.printf(" [constructor ERROR %s]", aoresult_to_str(con_result) );
-      else if( spi_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str((aoresult_t)spi_result) );
+      else if( lnk_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str(lnk_result) );
     Serial.printf("\n");
   }
   #endif // AOOSP_LOG_ENABLED
@@ -1525,16 +1709,10 @@ static aoresult_t aoosp_con_aread(aoosp_tele_t * tele, uint16_t addr) {
   // Set constants
   const uint8_t payloadsize = 0;
   const uint8_t tid = 0x15; // AREAD
-  //if( respsize ) *respsize = 4+0;
+  //if( respsize ) *respsize = AOOSP_TELE_MINSIZE+0;
 
   // Build telegram
-  tele->size    = payloadsize+4;
-
-  tele->data[0] = 0xA0 | BITS_SLICE(addr,6,10);
-  tele->data[1] = BITS_SLICE(addr,0,6)<<2 | BITS_SLICE(SIZE2PSI(payloadsize),1,3);
-  tele->data[2] = BITS_SLICE(SIZE2PSI(payloadsize),0,1)<<7 | tid;
-
-  tele->data[3] = aoosp_crc( tele->data , tele->size - 1 );
+  aoosp_con_head_crc(tele, addr, tid, payloadsize);
 
   return aoresult_ok;
 }
@@ -1556,13 +1734,13 @@ aoresult_t aoosp_send_aread(uint16_t addr) {
   aoosp_tele_t tele;
   aoresult_t   result    = aoresult_ok;
   aoresult_t   con_result= aoresult_ok;
-  aoresult_t   spi_result= aoresult_ok;
+  aoresult_t   lnk_result= aoresult_ok;
 
   // Construct, send and optionally destruct
   if(     result==aoresult_ok ) con_result= aoosp_con_aread(&tele,addr);
   if( con_result!=aoresult_ok ) result=con_result;
-  if(     result==aoresult_ok ) spi_result= aospi_tx(tele.data,tele.size);
-  if( spi_result!=aoresult_ok ) result= spi_result;
+  if(     result==aoresult_ok ) lnk_result= aospi_tx(tele.data,tele.size);
+  if( lnk_result!=aoresult_ok ) result= lnk_result;
 
   // Log
   #if AOOSP_LOG_ENABLED
@@ -1570,7 +1748,7 @@ aoresult_t aoosp_send_aread(uint16_t addr) {
     Serial.printf("aread(0x%03X)",addr);
     if( aoosp_loglevel >= aoosp_loglevel_tele ) Serial.printf(" [tele %s]",aoosp_prt_bytes(tele.data,tele.size));
     if( con_result!=aoresult_ok ) Serial.printf(" [constructor ERROR %s]", aoresult_to_str(con_result) );
-      else if( spi_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str((aoresult_t)spi_result) );
+      else if( lnk_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str(lnk_result) );
     Serial.printf("\n");
   }
   #endif // AOOSP_LOG_ENABLED
@@ -1591,16 +1769,10 @@ static aoresult_t aoosp_con_load(aoosp_tele_t * tele, uint16_t addr) {
   // Set constants
   const uint8_t payloadsize = 0;
   const uint8_t tid = 0x16; // LOAD
-  //if( respsize ) *respsize = 4+0;
+  //if( respsize ) *respsize = AOOSP_TELE_MINSIZE+0;
 
   // Build telegram
-  tele->size    = payloadsize+4;
-
-  tele->data[0] = 0xA0 | BITS_SLICE(addr,6,10);
-  tele->data[1] = BITS_SLICE(addr,0,6)<<2 | BITS_SLICE(SIZE2PSI(payloadsize),1,3);
-  tele->data[2] = BITS_SLICE(SIZE2PSI(payloadsize),0,1)<<7 | tid;
-
-  tele->data[3] = aoosp_crc( tele->data , tele->size - 1 );
+  aoosp_con_head_crc(tele, addr, tid, payloadsize);
 
   return aoresult_ok;
 }
@@ -1631,13 +1803,13 @@ aoresult_t aoosp_send_load(uint16_t addr) {
   aoosp_tele_t tele;
   aoresult_t   result    = aoresult_ok;
   aoresult_t   con_result= aoresult_ok;
-  aoresult_t   spi_result= aoresult_ok;
+  aoresult_t   lnk_result= aoresult_ok;
 
   // Construct, send and optionally destruct
   if(     result==aoresult_ok ) con_result= aoosp_con_load(&tele,addr);
   if( con_result!=aoresult_ok ) result=con_result;
-  if(     result==aoresult_ok ) spi_result= aospi_tx(tele.data,tele.size);
-  if( spi_result!=aoresult_ok ) result= spi_result;
+  if(     result==aoresult_ok ) lnk_result= aospi_tx(tele.data,tele.size);
+  if( lnk_result!=aoresult_ok ) result= lnk_result;
 
   // Log
   #if AOOSP_LOG_ENABLED
@@ -1645,7 +1817,7 @@ aoresult_t aoosp_send_load(uint16_t addr) {
     Serial.printf("load(0x%03X)",addr);
     if( aoosp_loglevel >= aoosp_loglevel_tele ) Serial.printf(" [tele %s]",aoosp_prt_bytes(tele.data,tele.size));
     if( con_result!=aoresult_ok ) Serial.printf(" [constructor ERROR %s]", aoresult_to_str(con_result) );
-      else if( spi_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str((aoresult_t)spi_result) );
+      else if( lnk_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str(lnk_result) );
     Serial.printf("\n");
   }
   #endif // AOOSP_LOG_ENABLED
@@ -1666,16 +1838,10 @@ static aoresult_t aoosp_con_gload(aoosp_tele_t * tele, uint16_t addr) {
   // Set constants
   const uint8_t payloadsize = 0;
   const uint8_t tid = 0x17; // GLOAD
-  //if( respsize ) *respsize = 4+0;
+  //if( respsize ) *respsize = AOOSP_TELE_MINSIZE+0;
 
   // Build telegram
-  tele->size    = payloadsize+4;
-
-  tele->data[0] = 0xA0 | BITS_SLICE(addr,6,10);
-  tele->data[1] = BITS_SLICE(addr,0,6)<<2 | BITS_SLICE(SIZE2PSI(payloadsize),1,3);
-  tele->data[2] = BITS_SLICE(SIZE2PSI(payloadsize),0,1)<<7 | tid;
-
-  tele->data[3] = aoosp_crc( tele->data , tele->size - 1 );
+  aoosp_con_head_crc(tele, addr, tid, payloadsize);
 
   return aoresult_ok;
 }
@@ -1701,13 +1867,13 @@ aoresult_t aoosp_send_gload(uint16_t addr) {
   aoosp_tele_t tele;
   aoresult_t   result    = aoresult_ok;
   aoresult_t   con_result= aoresult_ok;
-  aoresult_t   spi_result= aoresult_ok;
+  aoresult_t   lnk_result= aoresult_ok;
 
   // Construct, send and optionally destruct
   if(     result==aoresult_ok ) con_result= aoosp_con_gload(&tele,addr);
   if( con_result!=aoresult_ok ) result=con_result;
-  if(     result==aoresult_ok ) spi_result= aospi_tx(tele.data,tele.size);
-  if( spi_result!=aoresult_ok ) result= spi_result;
+  if(     result==aoresult_ok ) lnk_result= aospi_tx(tele.data,tele.size);
+  if( lnk_result!=aoresult_ok ) result= lnk_result;
 
   // Log
   #if AOOSP_LOG_ENABLED
@@ -1715,7 +1881,7 @@ aoresult_t aoosp_send_gload(uint16_t addr) {
     Serial.printf("gload(0x%03X)",addr);
     if( aoosp_loglevel >= aoosp_loglevel_tele ) Serial.printf(" [tele %s]",aoosp_prt_bytes(tele.data,tele.size));
     if( con_result!=aoresult_ok ) Serial.printf(" [constructor ERROR %s]", aoresult_to_str(con_result) );
-      else if( spi_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str((aoresult_t)spi_result) );
+      else if( lnk_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str(lnk_result) );
     Serial.printf("\n");
   }
   #endif // AOOSP_LOG_ENABLED
@@ -1739,20 +1905,13 @@ static aoresult_t aoosp_con_i2cread8(aoosp_tele_t * tele, uint16_t addr, uint8_t
   // Set constants
   const uint8_t payloadsize = 3; // daddr7, raddr, count
   const uint8_t tid = 0x18; // I2CREAD
-  // if( respsize ) *respsize = 4+0; // nothing
+  // if( respsize ) *respsize = AOOSP_TELE_MINSIZE+0; // nothing
 
   // Build telegram
-  tele->size    = payloadsize+4;
-
-  tele->data[0] = 0xA0 | BITS_SLICE(addr,6,10);
-  tele->data[1] = BITS_SLICE(addr,0,6)<<2 | BITS_SLICE(SIZE2PSI(payloadsize),1,3);
-  tele->data[2] = BITS_SLICE(SIZE2PSI(payloadsize),0,1)<<7 | tid;
-
   tele->data[3] = daddr7 << 1; // 7 bits address needs shifting
   tele->data[4] = raddr;
   tele->data[5] = count;
-
-  tele->data[6] = aoosp_crc( tele->data , tele->size - 1 );
+  aoosp_con_head_crc(tele, addr, tid, payloadsize);
 
   return aoresult_ok;
 }
@@ -1779,7 +1938,7 @@ static aoresult_t aoosp_con_i2cread8(aoosp_tele_t * tele, uint16_t addr, uint8_t
     @note   The SAID must have the I2C enable bit set in its OTP. On startup, 
             send SETCURCHN to power the I2C bus, see aoosp_exec_i2cpower().
     @note   This function is for the 8 bit mode (I2CCFG.I2C_12_BIT_ADDR=0),
-            see aoosp_send_i2cread12 for 12 bit mode.
+            see aoosp_send_i2cread12() for 12 bit mode.
     @note   The I2C transaction takes time, so wait after sending this telegram.
     @note   When logging enabled with aoosp_loglevel_set(), logs to Serial.
 */
@@ -1788,13 +1947,13 @@ aoresult_t aoosp_send_i2cread8(uint16_t addr, uint8_t daddr7, uint8_t raddr, uin
   aoosp_tele_t tele;
   aoresult_t   result    = aoresult_ok;
   aoresult_t   con_result= aoresult_ok;
-  aoresult_t   spi_result= aoresult_ok;
+  aoresult_t   lnk_result= aoresult_ok;
 
   // Construct, send and optionally destruct
   if(     result==aoresult_ok ) con_result= aoosp_con_i2cread8(&tele,addr,daddr7,raddr,count);
   if( con_result!=aoresult_ok ) result=con_result;
-  if(     result==aoresult_ok ) spi_result= aospi_tx(tele.data,tele.size);
-  if( spi_result!=aoresult_ok ) result= spi_result;
+  if(     result==aoresult_ok ) lnk_result= aospi_tx(tele.data,tele.size);
+  if( lnk_result!=aoresult_ok ) result= lnk_result;
 
   // Log
   #if AOOSP_LOG_ENABLED
@@ -1802,7 +1961,7 @@ aoresult_t aoosp_send_i2cread8(uint16_t addr, uint8_t daddr7, uint8_t raddr, uin
     Serial.printf("i2cread8(0x%03X,0x%02X,0x%02X,%d)",addr,daddr7,raddr,count );
     if( aoosp_loglevel >= aoosp_loglevel_tele ) Serial.printf(" [tele %s]",aoosp_prt_bytes(tele.data,tele.size));
     if( con_result!=aoresult_ok ) Serial.printf(" [constructor ERROR %s]", aoresult_to_str(con_result) );
-      else if( spi_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str((aoresult_t)spi_result) );
+      else if( lnk_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str(lnk_result) );
     Serial.printf("\n" );
   }
   #endif // AOOSP_LOG_ENABLED
@@ -1826,20 +1985,13 @@ static aoresult_t aoosp_con_i2cread12(aoosp_tele_t * tele, uint16_t addr, uint8_
   // Set constants
   const uint8_t payloadsize = 3; // daddr7, raddr hi, raddr lo | count
   const uint8_t tid = 0x18; // I2CREAD
-  // if( respsize ) *respsize = 4+0; // nothing
+  // if( respsize ) *respsize = AOOSP_TELE_MINSIZE+0; // nothing
 
   // Build telegram
-  tele->size    = payloadsize+4;
-
-  tele->data[0] = 0xA0 | BITS_SLICE(addr,6,10);
-  tele->data[1] = BITS_SLICE(addr,0,6)<<2 | BITS_SLICE(SIZE2PSI(payloadsize),1,3);
-  tele->data[2] = BITS_SLICE(SIZE2PSI(payloadsize),0,1)<<7 | tid;
-
   tele->data[3] = daddr7 << 1; // 7 bits address needs shifting
   tele->data[4] = BITS_SLICE(raddr,4,12);
   tele->data[5] = BITS_SLICE(raddr,0,4)<<4 | count;
-
-  tele->data[6] = aoosp_crc( tele->data , tele->size - 1 );
+  aoosp_con_head_crc(tele, addr, tid, payloadsize);
 
   return aoresult_ok;
 }
@@ -1866,7 +2018,7 @@ static aoresult_t aoosp_con_i2cread12(aoosp_tele_t * tele, uint16_t addr, uint8_
     @note   The SAID must have the I2C enable bit set in its OTP. On startup, 
             send SETCURCHN to power the I2C bus, see aoosp_exec_i2cpower().
     @note   This function is for the 12 bit mode (I2CCFG.I2C_12_BIT_ADDR=1),
-            see aoosp_send_i2cread8 for 8 bit mode.
+            see aoosp_send_i2cread8() for 8 bit mode.
     @note   Although raddr can only be 12 bits in this OSP telegram, 
             the I2C transaction uses 16 bits, by padding 0000 as MSBs.
     @note   The I2C transaction takes time, so wait after sending this telegram.
@@ -1877,13 +2029,13 @@ aoresult_t aoosp_send_i2cread12(uint16_t addr, uint8_t daddr7, uint16_t raddr, u
   aoosp_tele_t tele;
   aoresult_t   result    = aoresult_ok;
   aoresult_t   con_result= aoresult_ok;
-  aoresult_t   spi_result= aoresult_ok;
+  aoresult_t   lnk_result= aoresult_ok;
 
   // Construct, send and optionally destruct
   if(     result==aoresult_ok ) con_result= aoosp_con_i2cread12(&tele,addr,daddr7,raddr,count);
   if( con_result!=aoresult_ok ) result=con_result;
-  if(     result==aoresult_ok ) spi_result= aospi_tx(tele.data,tele.size);
-  if( spi_result!=aoresult_ok ) result= spi_result;
+  if(     result==aoresult_ok ) lnk_result= aospi_tx(tele.data,tele.size);
+  if( lnk_result!=aoresult_ok ) result= lnk_result;
 
   // Log
   #if AOOSP_LOG_ENABLED
@@ -1891,7 +2043,7 @@ aoresult_t aoosp_send_i2cread12(uint16_t addr, uint8_t daddr7, uint16_t raddr, u
     Serial.printf("i2cread12(0x%03X,0x%03X,0x%02X,%d)",addr,daddr7,raddr,count );
     if( aoosp_loglevel >= aoosp_loglevel_tele ) Serial.printf(" [tele %s]",aoosp_prt_bytes(tele.data,tele.size));
     if( con_result!=aoresult_ok ) Serial.printf(" [constructor ERROR %s]", aoresult_to_str(con_result) );
-      else if( spi_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str((aoresult_t)spi_result) );
+      else if( lnk_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str(lnk_result) );
     Serial.printf("\n" );
   }
   #endif // AOOSP_LOG_ENABLED
@@ -1918,20 +2070,13 @@ static aoresult_t aoosp_con_i2cwrite8(aoosp_tele_t * tele, uint16_t addr, uint8_
   // Set constants
   const uint8_t payloadsize = 2+count;  // daddr, raddr, buf (count)
   const uint8_t tid = 0x19; // I2CWRITE
-  // if( respsize ) *respsize = 4+0; // nothing
+  // if( respsize ) *respsize = AOOSP_TELE_MINSIZE+0; // nothing
 
   // Build telegram
-  tele->size    = payloadsize+4;
-
-  tele->data[0] = 0xA0 | BITS_SLICE(addr,6,10);
-  tele->data[1] = BITS_SLICE(addr,0,6)<<2 | BITS_SLICE(SIZE2PSI(payloadsize),1,3);
-  tele->data[2] = BITS_SLICE(SIZE2PSI(payloadsize),0,1)<<7 | tid;
-
   tele->data[3] = daddr7 << 1; // 7 bits device address needs shifting
   tele->data[4] = raddr;
   for( int i=0; i<count; i++ ) tele->data[5+i] = buf[i];
-
-  tele->data[5+count] = aoosp_crc( tele->data , tele->size - 1 );
+  aoosp_con_head_crc(tele, addr, tid, payloadsize);
 
   return aoresult_ok;
 }
@@ -1958,7 +2103,7 @@ static aoresult_t aoosp_con_i2cwrite8(aoosp_tele_t * tele, uint16_t addr, uint8_
     @note   The SAID must have the I2C enable bit set in its OTP. On startup, 
             send SETCURCHN to power the I2C bus, see aoosp_exec_i2cpower().
     @note   This function is for the 8 bit mode (I2CCFG.I2C_12_BIT_ADDR=0),
-            see aoosp_send_i2cread12 for 12 bit mode.
+            see aoosp_send_i2cread12() for 12 bit mode.
     @note   The I2C transaction takes time, so wait after sending this telegram.
     @note   A count of 3 results in a telegram with a PSI of 5. 
             OSP nodes adhering to OSP v1.0 (like in RGBBI) do not forward those. 
@@ -1971,21 +2116,22 @@ aoresult_t aoosp_send_i2cwrite8(uint16_t addr, uint8_t daddr7, uint8_t raddr, co
   aoosp_tele_t tele;
   aoresult_t   result    = aoresult_ok;
   aoresult_t   con_result= aoresult_ok;
-  aoresult_t   spi_result= aoresult_ok;
+  aoresult_t   lnk_result= aoresult_ok;
 
   // Construct, send and optionally destruct
   if(     result==aoresult_ok ) con_result= aoosp_con_i2cwrite8(&tele,addr,daddr7,raddr,buf,count);
   if( con_result!=aoresult_ok ) result=con_result;
-  if(     result==aoresult_ok ) spi_result= aospi_tx(tele.data,tele.size);
-  if( spi_result!=aoresult_ok ) result= spi_result;
+  if(     result==aoresult_ok ) lnk_result= aospi_tx(tele.data,tele.size);
+  if( lnk_result!=aoresult_ok ) result= lnk_result;
 
   // Log
   #if AOOSP_LOG_ENABLED
   if( aoosp_loglevel >= aoosp_loglevel_args ) {
-    Serial.printf("i2cwrite(0x%03X,0x%02X,0x%02X,0x[%s])",addr,daddr7,raddr,aoosp_prt_bytes(buf,count));
+                Serial.printf("i2cwrite(0x%03X,0x%02X,0x%02X,0x[%s])",addr,daddr7,raddr,
+      con_result==aoresult_ok ? aoosp_prt_bytes(buf,count) : "invalid");
     if( aoosp_loglevel >= aoosp_loglevel_tele ) Serial.printf(" [tele %s]",aoosp_prt_bytes(tele.data,tele.size));
     if( con_result!=aoresult_ok ) Serial.printf(" [constructor ERROR %s]", aoresult_to_str(con_result) );
-      else if( spi_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str((aoresult_t)spi_result) );
+      else if( lnk_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str(lnk_result) );
     Serial.printf("\n" );
   }
   #endif // AOOSP_LOG_ENABLED
@@ -2012,21 +2158,14 @@ static aoresult_t aoosp_con_i2cwrite12(aoosp_tele_t * tele, uint16_t addr, uint8
   // Set constants
   const uint8_t payloadsize = 3+count; // daddr, raddr hi, raddr lo, buf (count)
   const uint8_t tid = 0x19; // I2CWRITE
-  // if( respsize ) *respsize = 4+0; // nothing
+  // if( respsize ) *respsize = AOOSP_TELE_MINSIZE+0; // nothing
 
   // Build telegram
-  tele->size    = payloadsize+4;
-
-  tele->data[0] = 0xA0 | BITS_SLICE(addr,6,10);
-  tele->data[1] = BITS_SLICE(addr,0,6)<<2 | BITS_SLICE(SIZE2PSI(payloadsize),1,3);
-  tele->data[2] = BITS_SLICE(SIZE2PSI(payloadsize),0,1)<<7 | tid;
-
   tele->data[3] = daddr7 << 1; // 7 bits device address needs shifting
   tele->data[4] = 0b0000<<4 | BITS_SLICE(raddr,8,12); 
   tele->data[5] = BITS_SLICE(raddr,0,8);
   for( int i=0; i<count; i++ ) tele->data[6+i] = buf[i];
-
-  tele->data[6+count] = aoosp_crc( tele->data , tele->size - 1 );
+  aoosp_con_head_crc(tele, addr, tid, payloadsize);
 
   return aoresult_ok;
 }
@@ -2053,7 +2192,7 @@ static aoresult_t aoosp_con_i2cwrite12(aoosp_tele_t * tele, uint16_t addr, uint8
     @note   The SAID must have the I2C enable bit set in its OTP. On startup, 
             send SETCURCHN to power the I2C bus, see aoosp_exec_i2cpower().
     @note   This function is for the 12 bit mode (I2CCFG.I2C_12_BIT_ADDR=1),
-            see aoosp_send_i2cread8 for 8 bit mode.
+            see aoosp_send_i2cread8() for 8 bit mode.
     @note   Although raddr can only be 12 bits in this OSP telegram, 
             the I2C transaction uses 16 bits, by padding 0000 as MSBs.
     @note   The I2C transaction takes time, so wait after sending this telegram.
@@ -2068,21 +2207,22 @@ aoresult_t aoosp_send_i2cwrite12(uint16_t addr, uint8_t daddr7, uint16_t raddr, 
   aoosp_tele_t tele;
   aoresult_t   result    = aoresult_ok;
   aoresult_t   con_result= aoresult_ok;
-  aoresult_t   spi_result= aoresult_ok;
+  aoresult_t   lnk_result= aoresult_ok;
 
   // Construct, send and optionally destruct
   if(     result==aoresult_ok ) con_result= aoosp_con_i2cwrite12(&tele,addr,daddr7,raddr,buf,count);
   if( con_result!=aoresult_ok ) result=con_result;
-  if(     result==aoresult_ok ) spi_result= aospi_tx(tele.data,tele.size);
-  if( spi_result!=aoresult_ok ) result= spi_result;
+  if(     result==aoresult_ok ) lnk_result= aospi_tx(tele.data,tele.size);
+  if( lnk_result!=aoresult_ok ) result= lnk_result;
 
   // Log
   #if AOOSP_LOG_ENABLED
   if( aoosp_loglevel >= aoosp_loglevel_args ) {
-    Serial.printf("i2cwrite12(0x%03X,0x%02X,0x%03X,0x[%s])",addr,daddr7,raddr,aoosp_prt_bytes(buf,count));
+                Serial.printf("i2cwrite12(0x%03X,0x%02X,0x%03X,0x[%s])",addr,daddr7,raddr,
+      con_result==aoresult_ok ? aoosp_prt_bytes(buf,count) : "invalid");
     if( aoosp_loglevel >= aoosp_loglevel_tele ) Serial.printf(" [tele %s]",aoosp_prt_bytes(tele.data,tele.size));
     if( con_result!=aoresult_ok ) Serial.printf(" [constructor ERROR %s]", aoresult_to_str(con_result) );
-      else if( spi_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str((aoresult_t)spi_result) );
+      else if( lnk_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str(lnk_result) );
     Serial.printf("\n" );
   }
   #endif // AOOSP_LOG_ENABLED
@@ -2110,16 +2250,10 @@ static aoresult_t aoosp_con_readlast(aoosp_tele_t * tele, uint16_t addr, uint8_t
   // Set constants
   const uint8_t payloadsize = 0;
   const uint8_t tid = 0x1E; // READLAST
-  if( respsize ) *respsize = 4+8; // i2c read buffer
+  if( respsize ) *respsize = AOOSP_TELE_MINSIZE+8; // i2c read buffer
 
   // Build telegram
-  tele->size    = payloadsize+4;
-
-  tele->data[0] = 0xA0 | BITS_SLICE(addr,6,10);
-  tele->data[1] = BITS_SLICE(addr,0,6)<<2 | BITS_SLICE(SIZE2PSI(payloadsize),1,3);
-  tele->data[2] = BITS_SLICE(SIZE2PSI(payloadsize),0,1)<<7 | tid;
-
-  tele->data[3] = aoosp_crc( tele->data , tele->size - 1 );
+  aoosp_con_head_crc(tele, addr, tid, payloadsize);
 
   return aoresult_ok;
 }
@@ -2129,13 +2263,13 @@ static aoresult_t aoosp_des_readlast(aoosp_tele_t * tele, uint8_t * buf, int siz
   // Set constants
   const uint8_t payloadsize = 8; // buf (8 bytes)
   // Check telegram consistency
-  if( tele==0 || buf==0                        ) return aoresult_outargnull;
-  if( tele->size!=4+payloadsize                ) return aoresult_osp_size;
-  if( TELEPSI(tele)!=SIZE2PSI(payloadsize)     ) return aoresult_osp_psi;
-  if( BITS_SLICE(tele->data[0],4,8)!=0xA       ) return aoresult_osp_preamble;
-  if( BITS_SLICE(tele->data[2],0,7)!=0x1E      ) return aoresult_osp_tid;
-  if( aoosp_crc(tele->data,tele->size)!=0      ) return aoresult_osp_crc;
-  if( size<1 || size>8                         ) return aoresult_osp_arg;
+  if( tele==0 || buf==0                          ) return aoresult_outargnull; else { memset(buf, 0, size); }
+  if( tele->size!=AOOSP_TELE_MINSIZE+payloadsize ) return aoresult_osp_size;
+  if( TELEPSI(tele)!=SIZE2PSI(payloadsize)       ) return aoresult_osp_psi;
+  if( BITS_SLICE(tele->data[0],4,8)!=0xA         ) return aoresult_osp_preamble;
+  if( BITS_SLICE(tele->data[2],0,7)!=0x1E        ) return aoresult_osp_tid;
+  if( aoosp_crc(tele->data,tele->size)!=0        ) return aoresult_osp_crc;
+  if( size<1 || size>8                           ) return aoresult_osp_arg;
 
   // Get fields
   for( int i=0; i<size; i++ ) buf[i] = tele->data[11-size+i];
@@ -2170,15 +2304,15 @@ aoresult_t aoosp_send_readlast(uint16_t addr, uint8_t * buf, int size) {
   aoosp_tele_t resp;
   aoresult_t   result    = aoresult_ok;
   aoresult_t   con_result= aoresult_ok;
-  aoresult_t   spi_result= aoresult_ok;
+  aoresult_t   lnk_result= aoresult_ok;
   aoresult_t   des_result= aoresult_ok;
 
   // Construct, send and optionally destruct
   if(     result==aoresult_ok ) con_result= aoosp_con_readlast(&tele,addr,&resp.size);
   if( con_result!=aoresult_ok ) result=con_result;
-  if(     result==aoresult_ok ) spi_result= aospi_txrx(tele.data,tele.size,resp.data,resp.size);
-  if( spi_result!=aoresult_ok ) result= spi_result;
-  if(     result==aoresult_ok ) des_result = aoosp_des_readlast(&resp, buf, size);
+  if(     result==aoresult_ok ) lnk_result= aospi_txrx(tele.data,tele.size,resp.data,resp.size);
+  if( lnk_result!=aoresult_ok ) result= lnk_result;
+  if(     result==aoresult_ok ) des_result= aoosp_des_readlast(&resp, buf, size);
   if( des_result!=aoresult_ok ) result=des_result;
 
   // Log
@@ -2187,11 +2321,12 @@ aoresult_t aoosp_send_readlast(uint16_t addr, uint8_t * buf, int size) {
     Serial.printf("readlast(0x%03X)",addr);
     if( aoosp_loglevel >= aoosp_loglevel_tele ) Serial.printf(" [tele %s]",aoosp_prt_bytes(tele.data,tele.size));
     if( con_result!=aoresult_ok ) Serial.printf(" [constructor ERROR %s]", aoresult_to_str(con_result) );
-      else if( spi_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str((aoresult_t)spi_result) );
+      else if( lnk_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str(lnk_result) );
       else if( des_result!=aoresult_ok ) Serial.printf(" [destructor ERROR %s]", aoresult_to_str(des_result) );
     Serial.printf(" ->" );
     if( aoosp_loglevel >= aoosp_loglevel_tele ) Serial.printf(" [resp %s]",aoosp_prt_bytes(resp.data,resp.size));
-    Serial.printf(" i2c %s\n", aoosp_prt_bytes(buf,size) );
+    if( result==aoresult_ok ) Serial.printf(" i2c %s", aoosp_prt_bytes(buf,size) );
+    Serial.printf("\n");
   }
   #endif // AOOSP_LOG_ENABLED
 
@@ -2220,35 +2355,10 @@ static aoresult_t aoosp_con_goactive_sr(aoosp_tele_t * tele, uint16_t addr, uint
   // Set constants
   const uint8_t payloadsize = 0;
   const uint8_t tid = 0x25; // GOACTIVE_SR
-  if( respsize ) *respsize = 4+2; // temp,stat
+  if( respsize ) *respsize = AOOSP_TELE_MINSIZE+2; // temp,stat
 
   // Build telegram
-  tele->size    = payloadsize+4;
-
-  tele->data[0] = 0xA0 | BITS_SLICE(addr,6,10);
-  tele->data[1] = BITS_SLICE(addr,0,6)<<2 | BITS_SLICE(SIZE2PSI(payloadsize),1,3);
-  tele->data[2] = BITS_SLICE(SIZE2PSI(payloadsize),0,1)<<7 | tid;
-
-  tele->data[3] = aoosp_crc( tele->data , tele->size - 1 );
-
-  return aoresult_ok;
-}
-
-
-static aoresult_t aoosp_des_goactive_sr(aoosp_tele_t * tele, uint8_t * temp, uint8_t * stat) {
-  // Set constants
-  const uint8_t payloadsize = 2; // temp, stat 
-  // Check telegram consistency
-  if( tele==0 || stat==0                       ) return aoresult_outargnull;
-  if( tele->size!=4+payloadsize                ) return aoresult_osp_size;
-  if( TELEPSI(tele)!=SIZE2PSI(payloadsize)     ) return aoresult_osp_psi;
-  if( BITS_SLICE(tele->data[0],4,8)!=0xA       ) return aoresult_osp_preamble;
-  if( BITS_SLICE(tele->data[2],0,7)!=0x25      ) return aoresult_osp_tid;
-  if( aoosp_crc(tele->data,tele->size)!=0      ) return aoresult_osp_crc;
-
-  // Get fields
-  *temp = tele->data[3];
-  *stat = tele->data[4];
+  aoosp_con_head_crc(tele, addr, tid, payloadsize);
 
   return aoresult_ok;
 }
@@ -2274,15 +2384,15 @@ aoresult_t aoosp_send_goactive_sr(uint16_t addr, uint8_t * temp, uint8_t * stat)
   aoosp_tele_t resp;
   aoresult_t   result    = aoresult_ok;
   aoresult_t   con_result= aoresult_ok;
-  aoresult_t   spi_result= aoresult_ok;
+  aoresult_t   lnk_result= aoresult_ok;
   aoresult_t   des_result= aoresult_ok;
 
   // Construct, send and optionally destruct
   if(     result==aoresult_ok ) con_result= aoosp_con_goactive_sr(&tele,addr,&resp.size);
   if( con_result!=aoresult_ok ) result=con_result;
-  if(     result==aoresult_ok ) spi_result= aospi_txrx(tele.data,tele.size,resp.data,resp.size);
-  if( spi_result!=aoresult_ok ) result= spi_result;
-  if(     result==aoresult_ok ) des_result = aoosp_des_goactive_sr(&resp, temp, stat);
+  if(     result==aoresult_ok ) lnk_result= aospi_txrx(tele.data,tele.size,resp.data,resp.size);
+  if( lnk_result!=aoresult_ok ) result= lnk_result;
+  if(     result==aoresult_ok ) des_result= aoosp_des_xxx_sr(&resp, 0x25, temp, stat);
   if( des_result!=aoresult_ok ) result=des_result;
 
   // Log
@@ -2291,12 +2401,15 @@ aoresult_t aoosp_send_goactive_sr(uint16_t addr, uint8_t * temp, uint8_t * stat)
     Serial.printf("goactive_sr(0x%03X)",addr);
     if( aoosp_loglevel >= aoosp_loglevel_tele ) Serial.printf(" [tele %s]",aoosp_prt_bytes(tele.data,tele.size));
     if( con_result!=aoresult_ok ) Serial.printf(" [constructor ERROR %s]", aoresult_to_str(con_result) );
-      else if( spi_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str((aoresult_t)spi_result) );
+      else if( lnk_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str(lnk_result) );
       else if( des_result!=aoresult_ok ) Serial.printf(" [destructor ERROR %s]", aoresult_to_str(des_result) );
     Serial.printf(" ->" );
     if( aoosp_loglevel >= aoosp_loglevel_tele ) Serial.printf(" [resp %s]",aoosp_prt_bytes(resp.data,resp.size));
-    Serial.printf(" temp=0x%02X=%d stat=0x%02X=%s", *temp, aoosp_prt_temp_said(*temp), *stat, aoosp_prt_stat_said(*stat) );
-    Serial.printf(" (%d, %s)\n",  aoosp_prt_temp_rgbi(*temp), aoosp_prt_stat_rgbi(*stat) );
+    if( result==aoresult_ok ) {
+      Serial.printf(" temp=0x%02X=%d stat=0x%02X=%s", *temp, aoosp_prt_temp_said(*temp), *stat, aoosp_prt_stat_said(*stat) );
+      Serial.printf(" (%d, %s)",  aoosp_prt_temp_rgbi(*temp), aoosp_prt_stat_rgbi(*stat) );
+    }
+    Serial.printf("\n");
   }
   #endif // AOOSP_LOG_ENABLED
 
@@ -2339,16 +2452,10 @@ static aoresult_t aoosp_con_readstat(aoosp_tele_t * tele, uint16_t addr, uint8_t
   // Set constants
   const uint8_t payloadsize = 0;
   const uint8_t tid = 0x40; // READSTAT
-  if( respsize ) *respsize = 4+1; //  stat
+  if( respsize ) *respsize = AOOSP_TELE_MINSIZE+1; //  stat
 
   // Build telegram
-  tele->size    = payloadsize+4;
-
-  tele->data[0] = 0xA0 | BITS_SLICE(addr,6,10);
-  tele->data[1] = BITS_SLICE(addr,0,6)<<2 | BITS_SLICE(SIZE2PSI(payloadsize),1,3);
-  tele->data[2] = BITS_SLICE(SIZE2PSI(payloadsize),0,1)<<7 | tid;
-
-  tele->data[3] = aoosp_crc( tele->data , tele->size - 1 );
+  aoosp_con_head_crc(tele, addr, tid, payloadsize);
 
   return aoresult_ok;
 }
@@ -2358,12 +2465,12 @@ static aoresult_t aoosp_des_readstat(aoosp_tele_t * tele, uint8_t * stat) {
   // Set constants
   const uint8_t payloadsize = 1; // stat
   // Check telegram consistency
-  if( tele==0 || stat==0                       ) return aoresult_outargnull;
-  if( tele->size!=4+payloadsize                ) return aoresult_osp_size;
-  if( TELEPSI(tele)!=SIZE2PSI(payloadsize)     ) return aoresult_osp_psi;
-  if( BITS_SLICE(tele->data[0],4,8)!=0xA       ) return aoresult_osp_preamble;
-  if( BITS_SLICE(tele->data[2],0,7)!=0x40      ) return aoresult_osp_tid;
-  if( aoosp_crc(tele->data,tele->size)!=0      ) return aoresult_osp_crc;
+  if( tele==0 || stat==0                         ) return aoresult_outargnull; else { *stat=0; }
+  if( tele->size!=AOOSP_TELE_MINSIZE+payloadsize ) return aoresult_osp_size;
+  if( TELEPSI(tele)!=SIZE2PSI(payloadsize)       ) return aoresult_osp_psi;
+  if( BITS_SLICE(tele->data[0],4,8)!=0xA         ) return aoresult_osp_preamble;
+  if( BITS_SLICE(tele->data[2],0,7)!=0x40        ) return aoresult_osp_tid;
+  if( aoosp_crc(tele->data,tele->size)!=0        ) return aoresult_osp_crc;
 
   // Get fields
   *stat = tele->data[3];
@@ -2389,15 +2496,15 @@ aoresult_t aoosp_send_readstat(uint16_t addr, uint8_t * stat) {
   aoosp_tele_t resp;
   aoresult_t   result    = aoresult_ok;
   aoresult_t   con_result= aoresult_ok;
-  aoresult_t   spi_result= aoresult_ok;
+  aoresult_t   lnk_result= aoresult_ok;
   aoresult_t   des_result= aoresult_ok;
 
   // Construct, send and optionally destruct
   if(     result==aoresult_ok ) con_result= aoosp_con_readstat(&tele,addr,&resp.size);
   if( con_result!=aoresult_ok ) result=con_result;
-  if(     result==aoresult_ok ) spi_result= aospi_txrx(tele.data,tele.size,resp.data,resp.size);
-  if( spi_result!=aoresult_ok ) result= spi_result;
-  if(     result==aoresult_ok ) des_result = aoosp_des_readstat(&resp, stat);
+  if(     result==aoresult_ok ) lnk_result= aospi_txrx(tele.data,tele.size,resp.data,resp.size);
+  if( lnk_result!=aoresult_ok ) result= lnk_result;
+  if(     result==aoresult_ok ) des_result= aoosp_des_readstat(&resp, stat);
   if( des_result!=aoresult_ok ) result=des_result;
 
   // Log
@@ -2406,12 +2513,15 @@ aoresult_t aoosp_send_readstat(uint16_t addr, uint8_t * stat) {
     Serial.printf("readstat(0x%03X)",addr);
     if( aoosp_loglevel >= aoosp_loglevel_tele ) Serial.printf(" [tele %s]",aoosp_prt_bytes(tele.data,tele.size));
     if( con_result!=aoresult_ok ) Serial.printf(" [constructor ERROR %s]", aoresult_to_str(con_result) );
-      else if( spi_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str((aoresult_t)spi_result) );
+      else if( lnk_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str(lnk_result) );
       else if( des_result!=aoresult_ok ) Serial.printf(" [destructor ERROR %s]", aoresult_to_str(des_result) );
     Serial.printf(" ->" );
     if( aoosp_loglevel >= aoosp_loglevel_tele ) Serial.printf(" [resp %s]",aoosp_prt_bytes(resp.data,resp.size));
-    Serial.printf(" stat=0x%02X=%s", *stat, aoosp_prt_stat_said(*stat) );
-    Serial.printf(" (%s)\n", aoosp_prt_stat_rgbi(*stat) );
+    if( result==aoresult_ok ) {
+      Serial.printf(" stat=0x%02X=%s", *stat, aoosp_prt_stat_said(*stat) );
+      Serial.printf(" (%s)", aoosp_prt_stat_rgbi(*stat) );
+    }
+    Serial.printf("\n");
   }
   #endif // AOOSP_LOG_ENABLED
 
@@ -2435,16 +2545,10 @@ static aoresult_t aoosp_con_readtempstat(aoosp_tele_t * tele, uint16_t addr, uin
   // Set constants
   const uint8_t payloadsize = 0;
   const uint8_t tid = 0x42; // READTEMPSTAT
-  if( respsize ) *respsize = 4+2; // temp, stat
+  if( respsize ) *respsize = AOOSP_TELE_MINSIZE+2; // temp, stat
 
   // Build telegram
-  tele->size    = payloadsize+4;
-
-  tele->data[0] = 0xA0 | BITS_SLICE(addr,6,10);
-  tele->data[1] = BITS_SLICE(addr,0,6)<<2 | BITS_SLICE(SIZE2PSI(payloadsize),1,3);
-  tele->data[2] = BITS_SLICE(SIZE2PSI(payloadsize),0,1)<<7 | tid;
-
-  tele->data[3] = aoosp_crc( tele->data , tele->size - 1 );
+  aoosp_con_head_crc(tele, addr, tid, payloadsize);
 
   return aoresult_ok;
 }
@@ -2454,12 +2558,12 @@ static aoresult_t aoosp_des_readtempstat(aoosp_tele_t * tele, uint8_t * temp, ui
   // Set constants
   const uint8_t payloadsize = 2; // temp, stat
   // Check telegram consistency
-  if( tele==0 || temp==0 || stat==0            ) return aoresult_outargnull;
-  if( tele->size!=4+payloadsize                ) return aoresult_osp_size;
-  if( TELEPSI(tele)!=SIZE2PSI(payloadsize)     ) return aoresult_osp_psi;
-  if( BITS_SLICE(tele->data[0],4,8)!=0xA       ) return aoresult_osp_preamble;
-  if( BITS_SLICE(tele->data[2],0,7)!=0x42      ) return aoresult_osp_tid;
-  if( aoosp_crc(tele->data,tele->size)!=0      ) return aoresult_osp_crc;
+  if( tele==0 || temp==0 || stat==0              ) return aoresult_outargnull; else { *temp=0; *stat=0; }
+  if( tele->size!=AOOSP_TELE_MINSIZE+payloadsize ) return aoresult_osp_size;
+  if( TELEPSI(tele)!=SIZE2PSI(payloadsize)       ) return aoresult_osp_psi;
+  if( BITS_SLICE(tele->data[0],4,8)!=0xA         ) return aoresult_osp_preamble;
+  if( BITS_SLICE(tele->data[2],0,7)!=0x42        ) return aoresult_osp_tid;
+  if( aoosp_crc(tele->data,tele->size)!=0        ) return aoresult_osp_crc;
 
   // Get fields
   *temp = tele->data[3];
@@ -2491,15 +2595,15 @@ aoresult_t aoosp_send_readtempstat(uint16_t addr, uint8_t * temp, uint8_t * stat
   aoosp_tele_t resp;
   aoresult_t   result    = aoresult_ok;
   aoresult_t   con_result= aoresult_ok;
-  aoresult_t   spi_result= aoresult_ok;
+  aoresult_t   lnk_result= aoresult_ok;
   aoresult_t   des_result= aoresult_ok;
 
   // Construct, send and optionally destruct
   if(     result==aoresult_ok ) con_result= aoosp_con_readtempstat(&tele,addr,&resp.size);
   if( con_result!=aoresult_ok ) result=con_result;
-  if(     result==aoresult_ok ) spi_result= aospi_txrx(tele.data,tele.size,resp.data,resp.size);
-  if( spi_result!=aoresult_ok ) result= spi_result;
-  if(     result==aoresult_ok ) des_result = aoosp_des_readtempstat(&resp, temp, stat);
+  if(     result==aoresult_ok ) lnk_result= aospi_txrx(tele.data,tele.size,resp.data,resp.size);
+  if( lnk_result!=aoresult_ok ) result= lnk_result;
+  if(     result==aoresult_ok ) des_result= aoosp_des_readtempstat(&resp, temp, stat);
   if( des_result!=aoresult_ok ) result=des_result;
 
   // Log
@@ -2508,12 +2612,15 @@ aoresult_t aoosp_send_readtempstat(uint16_t addr, uint8_t * temp, uint8_t * stat
     Serial.printf("readtempstat(0x%03X)",addr);
     if( aoosp_loglevel >= aoosp_loglevel_tele ) Serial.printf(" [tele %s]",aoosp_prt_bytes(tele.data,tele.size));
     if( con_result!=aoresult_ok ) Serial.printf(" [constructor ERROR %s]", aoresult_to_str(con_result) );
-      else if( spi_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str((aoresult_t)spi_result) );
+      else if( lnk_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str(lnk_result) );
       else if( des_result!=aoresult_ok ) Serial.printf(" [destructor ERROR %s]", aoresult_to_str(des_result) );
     Serial.printf(" ->" );
     if( aoosp_loglevel >= aoosp_loglevel_tele ) Serial.printf(" [resp %s]",aoosp_prt_bytes(resp.data,resp.size));
-    Serial.printf(" temp=0x%02X=%d stat=0x%02X=%s", *temp, aoosp_prt_temp_said(*temp), *stat, aoosp_prt_stat_said(*stat) );
-    Serial.printf(" (%d, %s)\n",  aoosp_prt_temp_rgbi(*temp), aoosp_prt_stat_rgbi(*stat) );
+    if( result==aoresult_ok ) {
+      Serial.printf(" temp=0x%02X=%d stat=0x%02X=%s", *temp, aoosp_prt_temp_said(*temp), *stat, aoosp_prt_stat_said(*stat) );
+      Serial.printf(" (%d, %s)",  aoosp_prt_temp_rgbi(*temp), aoosp_prt_stat_rgbi(*stat) );
+    }
+    Serial.printf("\n");
   }
   #endif // AOOSP_LOG_ENABLED
 
@@ -2537,16 +2644,10 @@ static aoresult_t aoosp_con_readcomst(aoosp_tele_t * tele, uint16_t addr, uint8_
   // Set constants
   const uint8_t payloadsize = 0;
   const uint8_t tid = 0x44; // READCOMST
-  if( respsize ) *respsize = 4+1; // comst
+  if( respsize ) *respsize = AOOSP_TELE_MINSIZE+1; // comst
 
   // Build telegram
-  tele->size    = payloadsize+4;
-
-  tele->data[0] = 0xA0 | BITS_SLICE(addr,6,10);
-  tele->data[1] = BITS_SLICE(addr,0,6)<<2 | BITS_SLICE(SIZE2PSI(payloadsize),1,3);
-  tele->data[2] = BITS_SLICE(SIZE2PSI(payloadsize),0,1)<<7 | tid;
-
-  tele->data[3] = aoosp_crc( tele->data , tele->size - 1 );
+  aoosp_con_head_crc(tele, addr, tid, payloadsize);
 
   return aoresult_ok;
 }
@@ -2556,12 +2657,12 @@ static aoresult_t aoosp_des_readcomst(aoosp_tele_t * tele, uint8_t * com) {
   // Set constants
   const uint8_t payloadsize = 1; // com
   // Check telegram consistency
-  if( tele==0 || com==0                        ) return aoresult_outargnull;
-  if( tele->size!=4+payloadsize                ) return aoresult_osp_size;
-  if( TELEPSI(tele)!=SIZE2PSI(payloadsize)     ) return aoresult_osp_psi;
-  if( BITS_SLICE(tele->data[0],4,8)!=0xA       ) return aoresult_osp_preamble;
-  if( BITS_SLICE(tele->data[2],0,7)!=0x44      ) return aoresult_osp_tid;
-  if( aoosp_crc(tele->data,tele->size)!=0      ) return aoresult_osp_crc;
+  if( tele==0 || com==0                          ) return aoresult_outargnull;  else { *com=0; }
+  if( tele->size!=AOOSP_TELE_MINSIZE+payloadsize ) return aoresult_osp_size;
+  if( TELEPSI(tele)!=SIZE2PSI(payloadsize)       ) return aoresult_osp_psi;
+  if( BITS_SLICE(tele->data[0],4,8)!=0xA         ) return aoresult_osp_preamble;
+  if( BITS_SLICE(tele->data[2],0,7)!=0x44        ) return aoresult_osp_tid;
+  if( aoosp_crc(tele->data,tele->size)!=0        ) return aoresult_osp_crc;
 
   // Get fields
   *com= tele->data[3];
@@ -2589,15 +2690,15 @@ aoresult_t aoosp_send_readcomst(uint16_t addr, uint8_t * com) {
   aoosp_tele_t resp;
   aoresult_t   result    = aoresult_ok;
   aoresult_t   con_result= aoresult_ok;
-  aoresult_t   spi_result= aoresult_ok;
+  aoresult_t   lnk_result= aoresult_ok;
   aoresult_t   des_result= aoresult_ok;
 
   // Construct, send and optionally destruct
   if(     result==aoresult_ok ) con_result= aoosp_con_readcomst(&tele,addr,&resp.size);
   if( con_result!=aoresult_ok ) result=con_result;
-  if(     result==aoresult_ok ) spi_result= aospi_txrx(tele.data,tele.size,resp.data,resp.size);
-  if( spi_result!=aoresult_ok ) result= spi_result;
-  if(     result==aoresult_ok ) des_result = aoosp_des_readcomst(&resp, com);
+  if(     result==aoresult_ok ) lnk_result= aospi_txrx(tele.data,tele.size,resp.data,resp.size);
+  if( lnk_result!=aoresult_ok ) result= lnk_result;
+  if(     result==aoresult_ok ) des_result= aoosp_des_readcomst(&resp, com);
   if( des_result!=aoresult_ok ) result=des_result;
 
   // Log
@@ -2606,12 +2707,15 @@ aoresult_t aoosp_send_readcomst(uint16_t addr, uint8_t * com) {
     Serial.printf("readcomst(0x%03X)",addr);
     if( aoosp_loglevel >= aoosp_loglevel_tele ) Serial.printf(" [tele %s]",aoosp_prt_bytes(tele.data,tele.size));
     if( con_result!=aoresult_ok ) Serial.printf(" [constructor ERROR %s]", aoresult_to_str(con_result) );
-      else if( spi_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str((aoresult_t)spi_result) );
+      else if( lnk_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str(lnk_result) );
       else if( des_result!=aoresult_ok ) Serial.printf(" [destructor ERROR %s]", aoresult_to_str(des_result) );
     Serial.printf(" ->" );
     if( aoosp_loglevel >= aoosp_loglevel_tele ) Serial.printf(" [resp %s]",aoosp_prt_bytes(resp.data,resp.size));
-    Serial.printf(" com=0x%02X=%s", *com, aoosp_prt_com_said(*com) );
-    Serial.printf(" (%s)\n", aoosp_prt_com_rgbi(*com) );
+    if( result==aoresult_ok ) {
+      Serial.printf(" com=0x%02X=%s", *com, aoosp_prt_com_said(*com) );
+      Serial.printf(" (%s)", aoosp_prt_com_rgbi(*com) );
+    }
+    Serial.printf("\n");
   }
   #endif // AOOSP_LOG_ENABLED
 
@@ -2635,16 +2739,10 @@ static aoresult_t aoosp_con_readledst(aoosp_tele_t * tele, uint16_t addr, uint8_
   // Set constants
   const uint8_t payloadsize = 0;
   const uint8_t tid = 0x46; // READLEDST
-  if( respsize ) *respsize = 4+1; // ledst
+  if( respsize ) *respsize = AOOSP_TELE_MINSIZE+1; // ledst
 
   // Build telegram
-  tele->size    = payloadsize+4;
-
-  tele->data[0] = 0xA0 | BITS_SLICE(addr,6,10);
-  tele->data[1] = BITS_SLICE(addr,0,6)<<2 | BITS_SLICE(SIZE2PSI(payloadsize),1,3);
-  tele->data[2] = BITS_SLICE(SIZE2PSI(payloadsize),0,1)<<7 | tid;
-
-  tele->data[3] = aoosp_crc( tele->data , tele->size - 1 );
+  aoosp_con_head_crc(tele, addr, tid, payloadsize);
 
   return aoresult_ok;
 }
@@ -2654,12 +2752,12 @@ static aoresult_t aoosp_des_readledst(aoosp_tele_t * tele, uint8_t * ledst) {
   // Set constants
   const uint8_t payloadsize = 1; // ledst
   // Check telegram consistency
-  if( tele==0 || ledst==0                      ) return aoresult_outargnull;
-  if( tele->size!=4+payloadsize                ) return aoresult_osp_size;
-  if( TELEPSI(tele)!=SIZE2PSI(payloadsize)     ) return aoresult_osp_psi;
-  if( BITS_SLICE(tele->data[0],4,8)!=0xA       ) return aoresult_osp_preamble;
-  if( BITS_SLICE(tele->data[2],0,7)!=0x46      ) return aoresult_osp_tid;
-  if( aoosp_crc(tele->data,tele->size)!=0      ) return aoresult_osp_crc;
+  if( tele==0 || ledst==0                        ) return aoresult_outargnull; else { *ledst=0; }
+  if( tele->size!=AOOSP_TELE_MINSIZE+payloadsize ) return aoresult_osp_size;
+  if( TELEPSI(tele)!=SIZE2PSI(payloadsize)       ) return aoresult_osp_psi;
+  if( BITS_SLICE(tele->data[0],4,8)!=0xA         ) return aoresult_osp_preamble;
+  if( BITS_SLICE(tele->data[2],0,7)!=0x46        ) return aoresult_osp_tid;
+  if( aoosp_crc(tele->data,tele->size)!=0        ) return aoresult_osp_crc;
 
   // Get fields
   *ledst = tele->data[3];
@@ -2695,15 +2793,15 @@ aoresult_t aoosp_send_readledst(uint16_t addr, uint8_t * ledst) {
   aoosp_tele_t resp;
   aoresult_t   result    = aoresult_ok;
   aoresult_t   con_result= aoresult_ok;
-  aoresult_t   spi_result= aoresult_ok;
+  aoresult_t   lnk_result= aoresult_ok;
   aoresult_t   des_result= aoresult_ok;
 
   // Construct, send and optionally destruct
   if(     result==aoresult_ok ) con_result= aoosp_con_readledst(&tele,addr,&resp.size);
   if( con_result!=aoresult_ok ) result=con_result;
-  if(     result==aoresult_ok ) spi_result= aospi_txrx(tele.data,tele.size,resp.data,resp.size);
-  if( spi_result!=aoresult_ok ) result= spi_result;
-  if(     result==aoresult_ok ) des_result = aoosp_des_readledst(&resp, ledst);
+  if(     result==aoresult_ok ) lnk_result= aospi_txrx(tele.data,tele.size,resp.data,resp.size);
+  if( lnk_result!=aoresult_ok ) result= lnk_result;
+  if(     result==aoresult_ok ) des_result= aoosp_des_readledst(&resp, ledst);
   if( des_result!=aoresult_ok ) result=des_result;
 
   // Log
@@ -2712,11 +2810,12 @@ aoresult_t aoosp_send_readledst(uint16_t addr, uint8_t * ledst) {
     Serial.printf("readledst(0x%03X)",addr);
     if( aoosp_loglevel >= aoosp_loglevel_tele ) Serial.printf(" [tele %s]",aoosp_prt_bytes(tele.data,tele.size));
     if( con_result!=aoresult_ok ) Serial.printf(" [constructor ERROR %s]", aoresult_to_str(con_result) );
-      else if( spi_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str((aoresult_t)spi_result) );
+      else if( lnk_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str(lnk_result) );
       else if( des_result!=aoresult_ok ) Serial.printf(" [destructor ERROR %s]", aoresult_to_str(des_result) );
     Serial.printf(" ->" );
     if( aoosp_loglevel >= aoosp_loglevel_tele ) Serial.printf(" [resp %s]",aoosp_prt_bytes(resp.data,resp.size));
-    Serial.printf(" ledst=0x%02X=%s\n", *ledst, aoosp_prt_ledst(*ledst) );
+    if( result==aoresult_ok ) Serial.printf(" ledst=0x%02X=%s", *ledst, aoosp_prt_ledst(*ledst) );
+    Serial.printf("\n");
   }
   #endif // AOOSP_LOG_ENABLED
 
@@ -2737,18 +2836,11 @@ static aoresult_t aoosp_con_readledstchn(aoosp_tele_t * tele, uint16_t addr, uin
   // Set constants
   const uint8_t payloadsize = 1; // chn
   const uint8_t tid = 0x46; // READLEDST
-  if( respsize ) *respsize = 4+1; // ledst
+  if( respsize ) *respsize = AOOSP_TELE_MINSIZE+1; // ledst
 
   // Build telegram
-  tele->size    = payloadsize+4;
-
-  tele->data[0] = 0xA0 | BITS_SLICE(addr,6,10);
-  tele->data[1] = BITS_SLICE(addr,0,6)<<2 | BITS_SLICE(SIZE2PSI(payloadsize),1,3);
-  tele->data[2] = BITS_SLICE(SIZE2PSI(payloadsize),0,1)<<7 | tid;
-
   tele->data[3] = chn;
-
-  tele->data[4] = aoosp_crc( tele->data , tele->size - 1 );
+  aoosp_con_head_crc(tele, addr, tid, payloadsize);
 
   return aoresult_ok;
 }
@@ -2758,12 +2850,12 @@ static aoresult_t aoosp_des_readledstchn(aoosp_tele_t * tele, uint8_t * ledst) {
   // Set constants
   const uint8_t payloadsize = 1; // ledst
   // Check telegram consistency
-  if( tele==0 || ledst==0                      ) return aoresult_outargnull;
-  if( tele->size!=4+payloadsize                ) return aoresult_osp_size;
-  if( TELEPSI(tele)!=SIZE2PSI(payloadsize)     ) return aoresult_osp_psi;
-  if( BITS_SLICE(tele->data[0],4,8)!=0xA       ) return aoresult_osp_preamble;
-  if( BITS_SLICE(tele->data[2],0,7)!=0x46      ) return aoresult_osp_tid;
-  if( aoosp_crc(tele->data,tele->size)!=0      ) return aoresult_osp_crc;
+  if( tele==0 || ledst==0                        ) return aoresult_outargnull; else { *ledst=0; }
+  if( tele->size!=AOOSP_TELE_MINSIZE+payloadsize ) return aoresult_osp_size;
+  if( TELEPSI(tele)!=SIZE2PSI(payloadsize)       ) return aoresult_osp_psi;
+  if( BITS_SLICE(tele->data[0],4,8)!=0xA         ) return aoresult_osp_preamble;
+  if( BITS_SLICE(tele->data[2],0,7)!=0x46        ) return aoresult_osp_tid;
+  if( aoosp_crc(tele->data,tele->size)!=0        ) return aoresult_osp_crc;
 
   // Get fields
   *ledst = tele->data[3];
@@ -2797,15 +2889,15 @@ aoresult_t aoosp_send_readledstchn(uint16_t addr, uint8_t chn, uint8_t * ledst) 
   aoosp_tele_t resp;
   aoresult_t   result    = aoresult_ok;
   aoresult_t   con_result= aoresult_ok;
-  aoresult_t   spi_result= aoresult_ok;
+  aoresult_t   lnk_result= aoresult_ok;
   aoresult_t   des_result= aoresult_ok;
 
   // Construct, send and optionally destruct
   if(     result==aoresult_ok ) con_result= aoosp_con_readledstchn(&tele,addr,chn,&resp.size);
   if( con_result!=aoresult_ok ) result=con_result;
-  if(     result==aoresult_ok ) spi_result= aospi_txrx(tele.data,tele.size,resp.data,resp.size);
-  if( spi_result!=aoresult_ok ) result= spi_result;
-  if(     result==aoresult_ok ) des_result = aoosp_des_readledstchn(&resp, ledst);
+  if(     result==aoresult_ok ) lnk_result= aospi_txrx(tele.data,tele.size,resp.data,resp.size);
+  if( lnk_result!=aoresult_ok ) result= lnk_result;
+  if(     result==aoresult_ok ) des_result= aoosp_des_readledstchn(&resp, ledst);
   if( des_result!=aoresult_ok ) result=des_result;
 
   // Log
@@ -2814,11 +2906,12 @@ aoresult_t aoosp_send_readledstchn(uint16_t addr, uint8_t chn, uint8_t * ledst) 
     Serial.printf("readledstchn(0x%03X)",addr);
     if( aoosp_loglevel >= aoosp_loglevel_tele ) Serial.printf(" [tele %s]",aoosp_prt_bytes(tele.data,tele.size));
     if( con_result!=aoresult_ok ) Serial.printf(" [constructor ERROR %s]", aoresult_to_str(con_result) );
-      else if( spi_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str((aoresult_t)spi_result) );
+      else if( lnk_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str(lnk_result) );
       else if( des_result!=aoresult_ok ) Serial.printf(" [destructor ERROR %s]", aoresult_to_str(des_result) );
     Serial.printf(" ->" );
     if( aoosp_loglevel >= aoosp_loglevel_tele ) Serial.printf(" [resp %s]",aoosp_prt_bytes(resp.data,resp.size));
-    Serial.printf(" ledst=0x%02X=%s\n", *ledst, aoosp_prt_ledst(*ledst) );
+    if( result==aoresult_ok ) Serial.printf(" ledst=0x%02X=%s", *ledst, aoosp_prt_ledst(*ledst) );
+    Serial.printf("\n");
   }
   #endif // AOOSP_LOG_ENABLED
 
@@ -2842,16 +2935,10 @@ static aoresult_t aoosp_con_readtemp(aoosp_tele_t * tele, uint16_t addr, uint8_t
   // Set constants
   const uint8_t payloadsize = 0;
   const uint8_t tid = 0x48; // READTEMP
-  if( respsize ) *respsize = 4+1; // temp
+  if( respsize ) *respsize = AOOSP_TELE_MINSIZE+1; // temp
 
   // Build telegram
-  tele->size    = payloadsize+4;
-
-  tele->data[0] = 0xA0 | BITS_SLICE(addr,6,10);
-  tele->data[1] = BITS_SLICE(addr,0,6)<<2 | BITS_SLICE(SIZE2PSI(payloadsize),1,3);
-  tele->data[2] = BITS_SLICE(SIZE2PSI(payloadsize),0,1)<<7 | tid;
-
-  tele->data[3] = aoosp_crc( tele->data , tele->size - 1 );
+  aoosp_con_head_crc(tele, addr, tid, payloadsize);
 
   return aoresult_ok;
 }
@@ -2861,12 +2948,12 @@ static aoresult_t aoosp_des_readtemp(aoosp_tele_t * tele, uint8_t * temp) {
   // Set constants
   const uint8_t payloadsize = 1; // temp
   // Check telegram consistency
-  if( tele==0 || temp==0                       ) return aoresult_outargnull;
-  if( tele->size!=4+payloadsize                ) return aoresult_osp_size;
-  if( TELEPSI(tele)!=SIZE2PSI(payloadsize)     ) return aoresult_osp_psi;
-  if( BITS_SLICE(tele->data[0],4,8)!=0xA       ) return aoresult_osp_preamble;
-  if( BITS_SLICE(tele->data[2],0,7)!=0x48      ) return aoresult_osp_tid;
-  if( aoosp_crc(tele->data,tele->size)!=0      ) return aoresult_osp_crc;
+  if( tele==0 || temp==0                         ) return aoresult_outargnull; else { *temp=0; }  
+  if( tele->size!=AOOSP_TELE_MINSIZE+payloadsize ) return aoresult_osp_size;
+  if( TELEPSI(tele)!=SIZE2PSI(payloadsize)       ) return aoresult_osp_psi;
+  if( BITS_SLICE(tele->data[0],4,8)!=0xA         ) return aoresult_osp_preamble;
+  if( BITS_SLICE(tele->data[2],0,7)!=0x48        ) return aoresult_osp_tid;
+  if( aoosp_crc(tele->data,tele->size)!=0        ) return aoresult_osp_crc;
 
   // Get fields
   *temp = tele->data[3];
@@ -2894,15 +2981,15 @@ aoresult_t aoosp_send_readtemp(uint16_t addr, uint8_t * temp) {
   aoosp_tele_t resp;
   aoresult_t   result    = aoresult_ok;
   aoresult_t   con_result= aoresult_ok;
-  aoresult_t   spi_result= aoresult_ok;
+  aoresult_t   lnk_result= aoresult_ok;
   aoresult_t   des_result= aoresult_ok;
 
   // Construct, send and optionally destruct
   if(     result==aoresult_ok ) con_result= aoosp_con_readtemp(&tele,addr,&resp.size);
   if( con_result!=aoresult_ok ) result=con_result;
-  if(     result==aoresult_ok ) spi_result= aospi_txrx(tele.data,tele.size,resp.data,resp.size);
-  if( spi_result!=aoresult_ok ) result= spi_result;
-  if(     result==aoresult_ok ) des_result = aoosp_des_readtemp(&resp, temp);
+  if(     result==aoresult_ok ) lnk_result= aospi_txrx(tele.data,tele.size,resp.data,resp.size);
+  if( lnk_result!=aoresult_ok ) result= lnk_result;
+  if(     result==aoresult_ok ) des_result= aoosp_des_readtemp(&resp, temp);
   if( des_result!=aoresult_ok ) result=des_result;
 
   // Log
@@ -2911,12 +2998,15 @@ aoresult_t aoosp_send_readtemp(uint16_t addr, uint8_t * temp) {
     Serial.printf("readtemp(0x%03X)",addr);
     if( aoosp_loglevel >= aoosp_loglevel_tele ) Serial.printf(" [tele %s]",aoosp_prt_bytes(tele.data,tele.size));
     if( con_result!=aoresult_ok ) Serial.printf(" [constructor ERROR %s]", aoresult_to_str(con_result) );
-      else if( spi_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str((aoresult_t)spi_result) );
+      else if( lnk_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str(lnk_result) );
       else if( des_result!=aoresult_ok ) Serial.printf(" [destructor ERROR %s]", aoresult_to_str(des_result) );
     Serial.printf(" ->" );
     if( aoosp_loglevel >= aoosp_loglevel_tele ) Serial.printf(" [resp %s]",aoosp_prt_bytes(resp.data,resp.size));
-    Serial.printf(" temp=0x%02X=%d", *temp, aoosp_prt_temp_said(*temp) );
-    Serial.printf(" (%d)\n", aoosp_prt_temp_rgbi(*temp) );
+    if( result==aoresult_ok ) {
+      Serial.printf(" temp=0x%02X=%d", *temp, aoosp_prt_temp_said(*temp) );
+      Serial.printf(" (%d)", aoosp_prt_temp_rgbi(*temp) );
+    }
+    Serial.printf("\n");
   }
   #endif // AOOSP_LOG_ENABLED
 
@@ -2942,16 +3032,10 @@ static aoresult_t aoosp_con_readsetup(aoosp_tele_t * tele, uint16_t addr, uint8_
   // Set constants
   const uint8_t payloadsize = 0;
   const uint8_t tid = 0x4C; // READSETUP
-  if( respsize ) *respsize = 4+1; // flags
+  if( respsize ) *respsize = AOOSP_TELE_MINSIZE+1; // flags
 
   // Build telegram
-  tele->size    = payloadsize+4;
-
-  tele->data[0] = 0xA0 | BITS_SLICE(addr,6,10);
-  tele->data[1] = BITS_SLICE(addr,0,6)<<2 | BITS_SLICE(SIZE2PSI(payloadsize),1,3);
-  tele->data[2] = BITS_SLICE(SIZE2PSI(payloadsize),0,1)<<7 | tid;
-
-  tele->data[3] = aoosp_crc( tele->data , tele->size - 1 );
+  aoosp_con_head_crc(tele, addr, tid, payloadsize);
 
   return aoresult_ok;
 }
@@ -2961,12 +3045,12 @@ static aoresult_t aoosp_des_readsetup(aoosp_tele_t * tele, uint8_t *flags ) {
   // Set constants
   const uint8_t payloadsize = 1; // flags
   // Check telegram consistency
-  if( tele==0 || flags==0                      ) return aoresult_outargnull;
-  if( tele->size!=4+payloadsize                ) return aoresult_osp_size;
-  if( TELEPSI(tele)!=SIZE2PSI(payloadsize)     ) return aoresult_osp_psi;
-  if( BITS_SLICE(tele->data[0],4,8)!=0xA       ) return aoresult_osp_preamble;
-  if( BITS_SLICE(tele->data[2],0,7)!=0x4C      ) return aoresult_osp_tid;
-  if( aoosp_crc(tele->data,tele->size)!=0      ) return aoresult_osp_crc;
+  if( tele==0 || flags==0                        ) return aoresult_outargnull; else { *flags=0; }
+  if( tele->size!=AOOSP_TELE_MINSIZE+payloadsize ) return aoresult_osp_size;
+  if( TELEPSI(tele)!=SIZE2PSI(payloadsize)       ) return aoresult_osp_psi;
+  if( BITS_SLICE(tele->data[0],4,8)!=0xA         ) return aoresult_osp_preamble;
+  if( BITS_SLICE(tele->data[2],0,7)!=0x4C        ) return aoresult_osp_tid;
+  if( aoosp_crc(tele->data,tele->size)!=0        ) return aoresult_osp_crc;
 
   // Get fields
   *flags= tele->data[3];
@@ -2992,15 +3076,15 @@ aoresult_t aoosp_send_readsetup(uint16_t addr, uint8_t *flags ) {
   aoosp_tele_t resp;
   aoresult_t   result    = aoresult_ok;
   aoresult_t   con_result= aoresult_ok;
-  aoresult_t   spi_result= aoresult_ok;
+  aoresult_t   lnk_result= aoresult_ok;
   aoresult_t   des_result= aoresult_ok;
 
   // Construct, send and optionally destruct
   if(     result==aoresult_ok ) con_result= aoosp_con_readsetup(&tele,addr,&resp.size);
   if( con_result!=aoresult_ok ) result=con_result;
-  if(     result==aoresult_ok ) spi_result= aospi_txrx(tele.data,tele.size,resp.data,resp.size);
-  if( spi_result!=aoresult_ok ) result= spi_result;
-  if(     result==aoresult_ok ) des_result = aoosp_des_readsetup(&resp, flags);
+  if(     result==aoresult_ok ) lnk_result= aospi_txrx(tele.data,tele.size,resp.data,resp.size);
+  if( lnk_result!=aoresult_ok ) result= lnk_result;
+  if(     result==aoresult_ok ) des_result= aoosp_des_readsetup(&resp, flags);
   if( des_result!=aoresult_ok ) result=des_result;
 
   // Log
@@ -3009,11 +3093,12 @@ aoresult_t aoosp_send_readsetup(uint16_t addr, uint8_t *flags ) {
     Serial.printf("readsetup(0x%03X)",addr);
     if( aoosp_loglevel >= aoosp_loglevel_tele ) Serial.printf(" [tele %s]",aoosp_prt_bytes(tele.data,tele.size));
     if( con_result!=aoresult_ok ) Serial.printf(" [constructor ERROR %s]", aoresult_to_str(con_result) );
-      else if( spi_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str((aoresult_t)spi_result) );
+      else if( lnk_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str(lnk_result) );
       else if( des_result!=aoresult_ok ) Serial.printf(" [destructor ERROR %s]", aoresult_to_str(des_result) );
     Serial.printf(" ->" );
     if( aoosp_loglevel >= aoosp_loglevel_tele ) Serial.printf(" [resp %s]",aoosp_prt_bytes(resp.data,resp.size));
-    Serial.printf(" flags=0x%02X=%s\n", *flags, aoosp_prt_setup(*flags) );
+    if( result==aoresult_ok ) Serial.printf(" flags=0x%02X=%s", *flags, aoosp_prt_setup(*flags) );
+    Serial.printf("\n");
   }
   #endif // AOOSP_LOG_ENABLED
 
@@ -3033,18 +3118,11 @@ static aoresult_t aoosp_con_setsetup(aoosp_tele_t * tele, uint16_t addr, uint8_t
   // Set constants
   const uint8_t payloadsize = 1; // flags
   const uint8_t tid = 0x4D; // SETSETUP
-  //if( respsize ) *respsize = 4+0;
+  //if( respsize ) *respsize = AOOSP_TELE_MINSIZE+0;
 
   // Build telegram
-  tele->size    = payloadsize+4;
-
-  tele->data[0] = 0xA0 | BITS_SLICE(addr,6,10);
-  tele->data[1] = BITS_SLICE(addr,0,6)<<2 | BITS_SLICE(SIZE2PSI(payloadsize),1,3);
-  tele->data[2] = BITS_SLICE(SIZE2PSI(payloadsize),0,1)<<7 | tid;
-
   tele->data[3] = flags;
-
-  tele->data[4] = aoosp_crc( tele->data , tele->size - 1 );
+  aoosp_con_head_crc(tele, addr, tid, payloadsize);
 
   return aoresult_ok;
 }
@@ -3066,13 +3144,13 @@ aoresult_t aoosp_send_setsetup(uint16_t addr, uint8_t flags) {
   aoosp_tele_t tele;
   aoresult_t   result    = aoresult_ok;
   aoresult_t   con_result= aoresult_ok;
-  aoresult_t   spi_result= aoresult_ok;
+  aoresult_t   lnk_result= aoresult_ok;
 
   // Construct, send and optionally destruct
   if(     result==aoresult_ok ) con_result= aoosp_con_setsetup(&tele, addr, flags);
   if( con_result!=aoresult_ok ) result=con_result;
-  if(     result==aoresult_ok ) spi_result= aospi_tx(tele.data,tele.size);
-  if( spi_result!=aoresult_ok ) result= spi_result;
+  if(     result==aoresult_ok ) lnk_result= aospi_tx(tele.data,tele.size);
+  if( lnk_result!=aoresult_ok ) result= lnk_result;
 
   // Log
   #if AOOSP_LOG_ENABLED
@@ -3080,7 +3158,7 @@ aoresult_t aoosp_send_setsetup(uint16_t addr, uint8_t flags) {
     Serial.printf("setsetup(0x%03X,0x%02X)",addr,flags);
     if( aoosp_loglevel >= aoosp_loglevel_tele ) Serial.printf(" [tele %s]",aoosp_prt_bytes(tele.data,tele.size));
     if( con_result!=aoresult_ok ) Serial.printf(" [constructor ERROR %s]", aoresult_to_str(con_result) );
-      else if( spi_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str((aoresult_t)spi_result) );
+      else if( lnk_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str(lnk_result) );
     Serial.printf("\n" );
   }
   #endif // AOOSP_LOG_ENABLED
@@ -3101,16 +3179,10 @@ static aoresult_t aoosp_con_readpwm(aoosp_tele_t * tele, uint16_t addr, uint8_t 
   // Set constants
   const uint8_t payloadsize = 0;
   const uint8_t tid = 0x4E; // READPWM
-  if( respsize ) *respsize = 4+6; // red, green, blue
+  if( respsize ) *respsize = AOOSP_TELE_MINSIZE+6; // red, green, blue
 
   // Build telegram
-  tele->size    = payloadsize+4;
-
-  tele->data[0] = 0xA0 | BITS_SLICE(addr,6,10);
-  tele->data[1] = BITS_SLICE(addr,0,6)<<2 | BITS_SLICE(SIZE2PSI(payloadsize),1,3);
-  tele->data[2] = BITS_SLICE(SIZE2PSI(payloadsize),0,1)<<7 | tid;
-
-  tele->data[3] = aoosp_crc( tele->data , tele->size - 1 );
+  aoosp_con_head_crc(tele, addr, tid, payloadsize);
 
   return aoresult_ok;
 }
@@ -3121,7 +3193,7 @@ static aoresult_t aoosp_des_readpwm(aoosp_tele_t * tele, uint16_t *red, uint16_t
   // Set constants
   const uint8_t payloadsize = 6; // red hi, red lo, grn hi, grn lo, blu hi, blu lo
   // Check telegram consistency
-  if( tele==0 || red==0 || green==0 || blue==0 || daytimes==0 ) return aoresult_outargnull;
+  if( tele==0 || red==0 || green==0 || blue==0 || daytimes==0 ) return aoresult_outargnull; else { *red=0; *green=0; *blue=0; *daytimes=0; }
   if( tele->size!=4+payloadsize                               ) return aoresult_osp_size;
   if( TELEPSI(tele)!=SIZE2PSI(payloadsize)                    ) return aoresult_osp_psi;
   if( BITS_SLICE(tele->data[0],4,8)!=0xA                      ) return aoresult_osp_preamble;
@@ -3166,15 +3238,15 @@ aoresult_t aoosp_send_readpwm(uint16_t addr, uint16_t *red, uint16_t *green, uin
   aoosp_tele_t resp;
   aoresult_t   result    = aoresult_ok;
   aoresult_t   con_result= aoresult_ok;
-  aoresult_t   spi_result= aoresult_ok;
+  aoresult_t   lnk_result= aoresult_ok;
   aoresult_t   des_result= aoresult_ok;
 
   // Construct, send and optionally destruct
   if(     result==aoresult_ok ) con_result= aoosp_con_readpwm(&tele,addr,&resp.size);
   if( con_result!=aoresult_ok ) result=con_result;
-  if(     result==aoresult_ok ) spi_result= aospi_txrx(tele.data,tele.size,resp.data,resp.size);
-  if( spi_result!=aoresult_ok ) result= spi_result;
-  if(     result==aoresult_ok ) des_result = aoosp_des_readpwm(&resp, red, green, blue, daytimes);
+  if(     result==aoresult_ok ) lnk_result= aospi_txrx(tele.data,tele.size,resp.data,resp.size);
+  if( lnk_result!=aoresult_ok ) result= lnk_result;
+  if(     result==aoresult_ok ) des_result= aoosp_des_readpwm(&resp, red, green, blue, daytimes);
   if( des_result!=aoresult_ok ) result=des_result;
 
   // Log
@@ -3183,11 +3255,12 @@ aoresult_t aoosp_send_readpwm(uint16_t addr, uint16_t *red, uint16_t *green, uin
     Serial.printf("readpwm(0x%03X)",addr);
     if( aoosp_loglevel >= aoosp_loglevel_tele ) Serial.printf(" [tele %s]",aoosp_prt_bytes(tele.data,tele.size));
     if( con_result!=aoresult_ok ) Serial.printf(" [constructor ERROR %s]", aoresult_to_str(con_result) );
-      else if( spi_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str((aoresult_t)spi_result) );
+      else if( lnk_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str(lnk_result) );
       else if( des_result!=aoresult_ok ) Serial.printf(" [destructor ERROR %s]", aoresult_to_str(des_result) );
     Serial.printf(" ->" );
     if( aoosp_loglevel >= aoosp_loglevel_tele ) Serial.printf(" [resp %s]",aoosp_prt_bytes(resp.data,resp.size));
-    Serial.printf(" rgb=%s\n", aoosp_prt_pwm_rgbi(*red,*green,*blue,*daytimes) );
+    if( result==aoresult_ok ) Serial.printf(" rgb=%s", aoosp_prt_pwm_rgbi(*red,*green,*blue,*daytimes) );
+    Serial.printf("\n");
   }
   #endif // AOOSP_LOG_ENABLED
 
@@ -3208,18 +3281,11 @@ static aoresult_t aoosp_con_readpwmchn(aoosp_tele_t * tele, uint16_t addr, uint8
   // Set constants
   const uint8_t payloadsize = 1; // chn
   const uint8_t tid = 0x4E; // READPWMCHN
-  if( respsize ) *respsize = 4+6; // red, green, blue
+  if( respsize ) *respsize = AOOSP_TELE_MINSIZE+6; // red, green, blue
 
   // Build telegram
-  tele->size    = payloadsize+4;
-
-  tele->data[0] = 0xA0 | BITS_SLICE(addr,6,10);
-  tele->data[1] = BITS_SLICE(addr,0,6)<<2 | BITS_SLICE(SIZE2PSI(payloadsize),1,3);
-  tele->data[2] = BITS_SLICE(SIZE2PSI(payloadsize),0,1)<<7 | tid;
-
   tele->data[3] = chn;
-
-  tele->data[4] = aoosp_crc( tele->data , tele->size - 1 );
+  aoosp_con_head_crc(tele, addr, tid, payloadsize);
 
   return aoresult_ok;
 }
@@ -3230,12 +3296,12 @@ static aoresult_t aoosp_des_readpwmchn(aoosp_tele_t * tele, uint16_t *red, uint1
   // Set constants
   const uint8_t payloadsize = 6; // red hi, red lo, grn hi, grn lo, blu hi, blu lo
   // Check telegram consistency
-  if( tele==0 || red==0 || green==0 || blue==0 ) return aoresult_outargnull;
-  if( tele->size!=4+payloadsize                ) return aoresult_osp_size;
-  if( TELEPSI(tele)!=SIZE2PSI(payloadsize)     ) return aoresult_osp_psi;
-  if( BITS_SLICE(tele->data[0],4,8)!=0xA       ) return aoresult_osp_preamble;
-  if( BITS_SLICE(tele->data[2],0,7)!=0x4E      ) return aoresult_osp_tid;
-  if( aoosp_crc(tele->data,tele->size)!=0      ) return aoresult_osp_crc;
+  if( tele==0 || red==0 || green==0 || blue==0   ) return aoresult_outargnull; else { *red=0; *green=0; *blue=0; }
+  if( tele->size!=AOOSP_TELE_MINSIZE+payloadsize ) return aoresult_osp_size;
+  if( TELEPSI(tele)!=SIZE2PSI(payloadsize)       ) return aoresult_osp_psi;
+  if( BITS_SLICE(tele->data[0],4,8)!=0xA         ) return aoresult_osp_preamble;
+  if( BITS_SLICE(tele->data[2],0,7)!=0x4E        ) return aoresult_osp_tid;
+  if( aoosp_crc(tele->data,tele->size)!=0        ) return aoresult_osp_crc;
 
   // Get fields
   *red  = tele->data[3]<<8 | tele->data[4] ;
@@ -3275,15 +3341,15 @@ aoresult_t aoosp_send_readpwmchn(uint16_t addr, uint8_t chn, uint16_t *red, uint
   aoosp_tele_t resp;
   aoresult_t   result    = aoresult_ok;
   aoresult_t   con_result= aoresult_ok;
-  aoresult_t   spi_result= aoresult_ok;
+  aoresult_t   lnk_result= aoresult_ok;
   aoresult_t   des_result= aoresult_ok;
 
   // Construct, send and optionally destruct
   if(     result==aoresult_ok ) con_result= aoosp_con_readpwmchn(&tele,addr,chn,&resp.size);
   if( con_result!=aoresult_ok ) result=con_result;
-  if(     result==aoresult_ok ) spi_result= aospi_txrx(tele.data,tele.size,resp.data,resp.size);
-  if( spi_result!=aoresult_ok ) result= spi_result;
-  if(     result==aoresult_ok ) des_result = aoosp_des_readpwmchn(&resp, red, green, blue);
+  if(     result==aoresult_ok ) lnk_result= aospi_txrx(tele.data,tele.size,resp.data,resp.size);
+  if( lnk_result!=aoresult_ok ) result= lnk_result;
+  if(     result==aoresult_ok ) des_result= aoosp_des_readpwmchn(&resp, red, green, blue);
   if( des_result!=aoresult_ok ) result=des_result;
 
   // Log
@@ -3292,11 +3358,12 @@ aoresult_t aoosp_send_readpwmchn(uint16_t addr, uint8_t chn, uint16_t *red, uint
     Serial.printf("readpwmchn(0x%03X,%X)",addr,chn);
     if( aoosp_loglevel >= aoosp_loglevel_tele ) Serial.printf(" [tele %s]",aoosp_prt_bytes(tele.data,tele.size));
     if( con_result!=aoresult_ok ) Serial.printf(" [constructor ERROR %s]", aoresult_to_str(con_result) );
-      else if( spi_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str((aoresult_t)spi_result) );
+      else if( lnk_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str(lnk_result) );
       else if( des_result!=aoresult_ok ) Serial.printf(" [destructor ERROR %s]", aoresult_to_str(des_result) );
     Serial.printf(" ->" );
     if( aoosp_loglevel >= aoosp_loglevel_tele ) Serial.printf(" [resp %s]",aoosp_prt_bytes(resp.data,resp.size));
-    Serial.printf(" rgb=%s\n", aoosp_prt_pwm_said(*red,*green,*blue) );
+    if( result==aoresult_ok ) Serial.printf(" rgb=%s", aoosp_prt_pwm_said(*red,*green,*blue) );
+    Serial.printf("\n");
   }
   #endif // AOOSP_LOG_ENABLED
 
@@ -3320,23 +3387,16 @@ static aoresult_t aoosp_con_setpwm(aoosp_tele_t * tele, uint16_t addr, uint16_t 
   // Set constants
   const uint8_t payloadsize = 6; // red hi, red lo, grn hi, grn lo, blu hi, blu lo
   const uint8_t tid = 0x4F; // SETPWM
-  //if( respsize ) *respsize = 4+0;
+  //if( respsize ) *respsize = AOOSP_TELE_MINSIZE+0;
 
   // Build telegram
-  tele->size    = payloadsize+4;
-
-  tele->data[0] = 0xA0 | BITS_SLICE(addr,6,10);
-  tele->data[1] = BITS_SLICE(addr,0,6)<<2 | BITS_SLICE(SIZE2PSI(payloadsize),1,3);
-  tele->data[2] = BITS_SLICE(SIZE2PSI(payloadsize),0,1)<<7 | tid;
-
   tele->data[3] = BITS_SLICE(daytimes,2,3)<<7 | BITS_SLICE(red,8,15);
   tele->data[4] = BITS_SLICE(red,0,8);
   tele->data[5] = BITS_SLICE(daytimes,1,2)<<7 | BITS_SLICE(green,8,15);
   tele->data[6] = BITS_SLICE(green,0,8);
   tele->data[7] = BITS_SLICE(daytimes,0,1)<<7 | BITS_SLICE(blue,8,15);
   tele->data[8] = BITS_SLICE(blue,0,8);
-
-  tele->data[9] = aoosp_crc( tele->data , tele->size - 1 );
+  aoosp_con_head_crc(tele, addr, tid, payloadsize);
 
   return aoresult_ok;
 }
@@ -3370,13 +3430,13 @@ aoresult_t aoosp_send_setpwm(uint16_t addr, uint16_t red, uint16_t green, uint16
   aoosp_tele_t tele;
   aoresult_t   result    = aoresult_ok;
   aoresult_t   con_result= aoresult_ok;
-  aoresult_t   spi_result= aoresult_ok;
+  aoresult_t   lnk_result= aoresult_ok;
 
   // Construct, send and optionally destruct
   if(     result==aoresult_ok ) con_result= aoosp_con_setpwm(&tele, addr, red, green, blue, daytimes);
   if( con_result!=aoresult_ok ) result=con_result;
-  if(     result==aoresult_ok ) spi_result= aospi_tx(tele.data,tele.size);
-  if( spi_result!=aoresult_ok ) result= spi_result;
+  if(     result==aoresult_ok ) lnk_result= aospi_tx(tele.data,tele.size);
+  if( lnk_result!=aoresult_ok ) result= lnk_result;
 
   // Log
   #if AOOSP_LOG_ENABLED
@@ -3384,7 +3444,7 @@ aoresult_t aoosp_send_setpwm(uint16_t addr, uint16_t red, uint16_t green, uint16
     Serial.printf("setpwm(0x%03X,0x%04X,0x%04X,0x%04X,%X)",addr,red,green,blue,daytimes);
     if( aoosp_loglevel >= aoosp_loglevel_tele ) Serial.printf(" [tele %s]",aoosp_prt_bytes(tele.data,tele.size));
     if( con_result!=aoresult_ok ) Serial.printf(" [constructor ERROR %s]", aoresult_to_str(con_result) );
-      else if( spi_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str((aoresult_t)spi_result) );
+      else if( lnk_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str(lnk_result) );
     Serial.printf("\n" );
   }
   #endif // AOOSP_LOG_ENABLED
@@ -3406,26 +3466,18 @@ static aoresult_t aoosp_con_setpwmchn(aoosp_tele_t * tele, uint16_t addr, uint8_
   // Set constants
   const uint8_t payloadsize = 8; // chn, dummy, red hi, red lo, grn hi, grn lo, blu hi, blu lo
   const uint8_t tid = 0x4F; // SETPWMCHN (same SETPWM of OSP V1)
-  //if( respsize ) *respsize = 4+0;
+  //if( respsize ) *respsize = AOOSP_TELE_MINSIZE+0;
 
   // Build telegram
-  tele->size    = payloadsize+4;
-
-  tele->data[0] = 0xA0 | BITS_SLICE(addr,6,10);
-  tele->data[1] = BITS_SLICE(addr,0,6)<<2 | BITS_SLICE(SIZE2PSI(payloadsize),1,3);
-  tele->data[2] = BITS_SLICE(SIZE2PSI(payloadsize),0,1)<<7 | tid;
-
   tele->data[3] = chn;
   tele->data[4] = 0xFF; // dummy;
-
   tele->data[5] = BITS_SLICE(red,8,16);
   tele->data[6] = BITS_SLICE(red,0,8);
   tele->data[7] = BITS_SLICE(green,8,16);
   tele->data[8] = BITS_SLICE(green,0,8);
   tele->data[9] = BITS_SLICE(blue,8,16);
   tele->data[10]= BITS_SLICE(blue,0,8);
-
-  tele->data[11] = aoosp_crc( tele->data , tele->size - 1 );
+  aoosp_con_head_crc(tele, addr, tid, payloadsize);
 
   return aoresult_ok;
 }
@@ -3461,13 +3513,13 @@ aoresult_t aoosp_send_setpwmchn(uint16_t addr, uint8_t chn, uint16_t red, uint16
   aoosp_tele_t tele;
   aoresult_t   result    = aoresult_ok;
   aoresult_t   con_result= aoresult_ok;
-  aoresult_t   spi_result= aoresult_ok;
+  aoresult_t   lnk_result= aoresult_ok;
 
   // Construct, send and optionally destruct
   if(     result==aoresult_ok ) con_result= aoosp_con_setpwmchn(&tele, addr, chn, red, green, blue);
   if( con_result!=aoresult_ok ) result=con_result;
-  if(     result==aoresult_ok ) spi_result= aospi_tx(tele.data,tele.size);
-  if( spi_result!=aoresult_ok ) result= spi_result;
+  if(     result==aoresult_ok ) lnk_result= aospi_tx(tele.data,tele.size);
+  if( lnk_result!=aoresult_ok ) result= lnk_result;
 
   // Log
   #if AOOSP_LOG_ENABLED
@@ -3475,7 +3527,7 @@ aoresult_t aoosp_send_setpwmchn(uint16_t addr, uint8_t chn, uint16_t red, uint16
     Serial.printf("setpwmchn(0x%03X,%X,0x%04X,0x%04X,0x%04X)",addr,chn,red,green,blue);
     if( aoosp_loglevel >= aoosp_loglevel_tele ) Serial.printf(" [tele %s]",aoosp_prt_bytes(tele.data,tele.size));
     if( con_result!=aoresult_ok ) Serial.printf(" [constructor ERROR %s]", aoresult_to_str(con_result) );
-      else if( spi_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str((aoresult_t)spi_result) );
+      else if( lnk_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str(lnk_result) );
     Serial.printf("\n" );
   }
   #endif // AOOSP_LOG_ENABLED
@@ -3497,18 +3549,11 @@ static aoresult_t aoosp_con_readcurchn(aoosp_tele_t * tele, uint16_t addr, uint8
   // Set constants
   const uint8_t payloadsize = 1; // chn
   const uint8_t tid = 0x50; // READCURCHN
-  if( respsize ) *respsize = 4+2; // 3*4 PWM bits, 4 flags
+  if( respsize ) *respsize = AOOSP_TELE_MINSIZE+2; // 3*4 PWM bits, 4 flags
 
   // Build telegram
-  tele->size    = payloadsize+4;
-
-  tele->data[0] = 0xA0 | BITS_SLICE(addr,6,10);
-  tele->data[1] = BITS_SLICE(addr,0,6)<<2 | BITS_SLICE(SIZE2PSI(payloadsize),1,3);
-  tele->data[2] = BITS_SLICE(SIZE2PSI(payloadsize),0,1)<<7 | tid;
-
   tele->data[3] = chn;
-
-  tele->data[4] = aoosp_crc( tele->data , tele->size - 1 );
+  aoosp_con_head_crc(tele, addr, tid, payloadsize);
 
   return aoresult_ok;
 }
@@ -3518,7 +3563,7 @@ static aoresult_t aoosp_des_readcurchn(aoosp_tele_t * tele, uint8_t *flags, uint
   // Set constants
   const uint8_t payloadsize = 2; // flags|rcur, gcur|bcur
   // Check telegram consistency
-  if( tele==0 || flags==0 || rcur==0 || gcur==0 || bcur==0 ) return aoresult_outargnull;
+  if( tele==0 || flags==0 || rcur==0 || gcur==0 || bcur==0 ) return aoresult_outargnull; else { *flags=0; *rcur=0; *gcur=0; *bcur=0; }
   if( tele->size!=4+payloadsize                            ) return aoresult_osp_size;
   if( TELEPSI(tele)!=SIZE2PSI(payloadsize)                 ) return aoresult_osp_psi;
   if( BITS_SLICE(tele->data[0],4,8)!=0xA                   ) return aoresult_osp_preamble;
@@ -3561,15 +3606,15 @@ aoresult_t aoosp_send_readcurchn(uint16_t addr, uint8_t chn, uint8_t *flags, uin
   aoosp_tele_t resp;
   aoresult_t   result    = aoresult_ok;
   aoresult_t   con_result= aoresult_ok;
-  aoresult_t   spi_result= aoresult_ok;
+  aoresult_t   lnk_result= aoresult_ok;
   aoresult_t   des_result= aoresult_ok;
 
   // Construct, send and optionally destruct
   if(     result==aoresult_ok ) con_result= aoosp_con_readcurchn(&tele,addr,chn,&resp.size);
   if( con_result!=aoresult_ok ) result=con_result;
-  if(     result==aoresult_ok ) spi_result= aospi_txrx(tele.data,tele.size,resp.data,resp.size);
-  if( spi_result!=aoresult_ok ) result= spi_result;
-  if(     result==aoresult_ok ) des_result = aoosp_des_readcurchn(&resp, flags, rcur, gcur, bcur);
+  if(     result==aoresult_ok ) lnk_result= aospi_txrx(tele.data,tele.size,resp.data,resp.size);
+  if( lnk_result!=aoresult_ok ) result= lnk_result;
+  if(     result==aoresult_ok ) des_result= aoosp_des_readcurchn(&resp, flags, rcur, gcur, bcur);
   if( des_result!=aoresult_ok ) result=des_result;
 
   // Log
@@ -3578,11 +3623,12 @@ aoresult_t aoosp_send_readcurchn(uint16_t addr, uint8_t chn, uint8_t *flags, uin
     Serial.printf("readcurchn(0x%03X,%X)",addr,chn);
     if( aoosp_loglevel >= aoosp_loglevel_tele ) Serial.printf(" [tele %s]",aoosp_prt_bytes(tele.data,tele.size));
     if( con_result!=aoresult_ok ) Serial.printf(" [constructor ERROR %s]", aoresult_to_str(con_result) );
-      else if( spi_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str((aoresult_t)spi_result) );
+      else if( lnk_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str(lnk_result) );
       else if( des_result!=aoresult_ok ) Serial.printf(" [destructor ERROR %s]", aoresult_to_str(des_result) );
     Serial.printf(" ->" );
     if( aoosp_loglevel >= aoosp_loglevel_tele ) Serial.printf(" [resp %s]",aoosp_prt_bytes(resp.data,resp.size));
-    Serial.printf(" flags=%s rcur=%X gcur=%X bcur=%X\n", aoosp_prt_curchn(*flags), *rcur,*gcur,*bcur );
+    if( result==aoresult_ok ) Serial.printf(" flags=%s rcur=%X gcur=%X bcur=%X", aoosp_prt_curchn(*flags), *rcur,*gcur,*bcur );
+    Serial.printf("\n");
   }
   #endif // AOOSP_LOG_ENABLED
 
@@ -3610,21 +3656,13 @@ static aoresult_t aoosp_con_setcurchn(aoosp_tele_t * tele, uint16_t addr, uint8_
   // Set constants
   const uint8_t payloadsize = 3; // chn, flags|rcur, gcur|bcur
   const uint8_t tid = 0x51; // SETCURCHN
-  //if( respsize ) *respsize = 4+0;
+  //if( respsize ) *respsize = AOOSP_TELE_MINSIZE+0;
 
   // Build telegram
-  tele->size    = payloadsize+4;
-
-  tele->data[0] = 0xA0 | BITS_SLICE(addr,6,10);
-  tele->data[1] = BITS_SLICE(addr,0,6)<<2 | BITS_SLICE(SIZE2PSI(payloadsize),1,3);
-  tele->data[2] = BITS_SLICE(SIZE2PSI(payloadsize),0,1)<<7 | tid;
-
   tele->data[3] = chn;
-
   tele->data[4] = flags<<4 | rcur;
   tele->data[5] = gcur<<4 | bcur ;
-
-  tele->data[6] = aoosp_crc( tele->data , tele->size - 1 );
+  aoosp_con_head_crc(tele, addr, tid, payloadsize);
 
   return aoresult_ok;
 }
@@ -3655,13 +3693,13 @@ aoresult_t aoosp_send_setcurchn(uint16_t addr, uint8_t chn, uint8_t flags, uint8
   aoosp_tele_t tele;
   aoresult_t   result    = aoresult_ok;
   aoresult_t   con_result= aoresult_ok;
-  aoresult_t   spi_result= aoresult_ok;
+  aoresult_t   lnk_result= aoresult_ok;
 
   // Construct, send and optionally destruct
   if(     result==aoresult_ok ) con_result= aoosp_con_setcurchn(&tele, addr, chn, flags, rcur, gcur, bcur);
   if( con_result!=aoresult_ok ) result=con_result;
-  if(     result==aoresult_ok ) spi_result= aospi_tx(tele.data,tele.size);
-  if( spi_result!=aoresult_ok ) result= spi_result;
+  if(     result==aoresult_ok ) lnk_result= aospi_tx(tele.data,tele.size);
+  if( lnk_result!=aoresult_ok ) result= lnk_result;
 
   // Log
   #if AOOSP_LOG_ENABLED
@@ -3669,7 +3707,7 @@ aoresult_t aoosp_send_setcurchn(uint16_t addr, uint8_t chn, uint8_t flags, uint8
     Serial.printf("setcurchn(0x%03X,%X,%s,%X,%X,%X)",addr,chn,aoosp_prt_curchn(flags),rcur,gcur,bcur);
     if( aoosp_loglevel >= aoosp_loglevel_tele ) Serial.printf(" [tele %s]",aoosp_prt_bytes(tele.data,tele.size));
     if( con_result!=aoresult_ok ) Serial.printf(" [constructor ERROR %s]", aoresult_to_str(con_result) );
-      else if( spi_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str((aoresult_t)spi_result) );
+      else if( lnk_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str(lnk_result) );
     Serial.printf("\n" );
   }
   #endif // AOOSP_LOG_ENABLED
@@ -3695,16 +3733,10 @@ static aoresult_t aoosp_con_readadc(aoosp_tele_t * tele, uint16_t addr, uint8_t 
   // Set constants
   const uint8_t payloadsize = 0;
   const uint8_t tid = 0x54; // READADC
-  if( respsize ) *respsize = 4+1; // flags
+  if( respsize ) *respsize = AOOSP_TELE_MINSIZE+1; // flags
 
   // Build telegram
-  tele->size    = payloadsize+4;
-
-  tele->data[0] = 0xA0 | BITS_SLICE(addr,6,10);
-  tele->data[1] = BITS_SLICE(addr,0,6)<<2 | BITS_SLICE(SIZE2PSI(payloadsize),1,3);
-  tele->data[2] = BITS_SLICE(SIZE2PSI(payloadsize),0,1)<<7 | tid;
-
-  tele->data[3] = aoosp_crc( tele->data , tele->size - 1 );
+  aoosp_con_head_crc(tele, addr, tid, payloadsize);
 
   return aoresult_ok;
 }
@@ -3714,12 +3746,12 @@ static aoresult_t aoosp_des_readadc(aoosp_tele_t * tele, uint8_t *flags ) {
   // Set constants
   const uint8_t payloadsize = 1; // flags
   // Check telegram consistency
-  if( tele==0 || flags==0                      ) return aoresult_outargnull;
-  if( tele->size!=4+payloadsize                ) return aoresult_osp_size;
-  if( TELEPSI(tele)!=SIZE2PSI(payloadsize)     ) return aoresult_osp_psi;
-  if( BITS_SLICE(tele->data[0],4,8)!=0xA       ) return aoresult_osp_preamble;
-  if( BITS_SLICE(tele->data[2],0,7)!=0x54      ) return aoresult_osp_tid;
-  if( aoosp_crc(tele->data,tele->size)!=0      ) return aoresult_osp_crc;
+  if( tele==0 || flags==0                        ) return aoresult_outargnull; else { *flags=0; }
+  if( tele->size!=AOOSP_TELE_MINSIZE+payloadsize ) return aoresult_osp_size;
+  if( TELEPSI(tele)!=SIZE2PSI(payloadsize)       ) return aoresult_osp_psi;
+  if( BITS_SLICE(tele->data[0],4,8)!=0xA         ) return aoresult_osp_preamble;
+  if( BITS_SLICE(tele->data[2],0,7)!=0x54        ) return aoresult_osp_tid;
+  if( aoosp_crc(tele->data,tele->size)!=0        ) return aoresult_osp_crc;
 
   // Get fields
   *flags= tele->data[3];
@@ -3749,15 +3781,15 @@ aoresult_t aoosp_send_readadc(uint16_t addr, uint8_t *flags ) {
   aoosp_tele_t resp;
   aoresult_t   result    = aoresult_ok;
   aoresult_t   con_result= aoresult_ok;
-  aoresult_t   spi_result= aoresult_ok;
+  aoresult_t   lnk_result= aoresult_ok;
   aoresult_t   des_result= aoresult_ok;
 
   // Construct, send and optionally destruct
   if(     result==aoresult_ok ) con_result= aoosp_con_readadc(&tele,addr,&resp.size);
   if( con_result!=aoresult_ok ) result=con_result;
-  if(     result==aoresult_ok ) spi_result= aospi_txrx(tele.data,tele.size,resp.data,resp.size);
-  if( spi_result!=aoresult_ok ) result= spi_result;
-  if(     result==aoresult_ok ) des_result = aoosp_des_readadc(&resp, flags);
+  if(     result==aoresult_ok ) lnk_result= aospi_txrx(tele.data,tele.size,resp.data,resp.size);
+  if( lnk_result!=aoresult_ok ) result= lnk_result;
+  if(     result==aoresult_ok ) des_result= aoosp_des_readadc(&resp, flags);
   if( des_result!=aoresult_ok ) result=des_result;
 
   // Log
@@ -3766,11 +3798,12 @@ aoresult_t aoosp_send_readadc(uint16_t addr, uint8_t *flags ) {
     Serial.printf("readadc(0x%03X)",addr);
     if( aoosp_loglevel >= aoosp_loglevel_tele ) Serial.printf(" [tele %s]",aoosp_prt_bytes(tele.data,tele.size));
     if( con_result!=aoresult_ok ) Serial.printf(" [constructor ERROR %s]", aoresult_to_str(con_result) );
-      else if( spi_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str((aoresult_t)spi_result) );
+      else if( lnk_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str(lnk_result) );
       else if( des_result!=aoresult_ok ) Serial.printf(" [destructor ERROR %s]", aoresult_to_str(des_result) );
     Serial.printf(" ->" );
     if( aoosp_loglevel >= aoosp_loglevel_tele ) Serial.printf(" [resp %s]",aoosp_prt_bytes(resp.data,resp.size));
-    Serial.printf(" flags=0x%02X\n", *flags );
+    if( result==aoresult_ok ) Serial.printf(" flags=0x%02X", *flags );
+    Serial.printf("\n");
   }
   #endif // AOOSP_LOG_ENABLED
 
@@ -3783,27 +3816,20 @@ aoresult_t aoosp_send_readadc(uint16_t addr, uint8_t *flags ) {
 
 
 static aoresult_t aoosp_con_setadc(aoosp_tele_t * tele, uint16_t addr, uint8_t flags) {
- // Check input parameters
- if( tele==0                ) return aoresult_outargnull;
- if( !AOOSP_ADDR_ISOK(addr) ) return aoresult_osp_addr;
+  // Check input parameters
+  if( tele==0                ) return aoresult_outargnull;
+  if( !AOOSP_ADDR_ISOK(addr) ) return aoresult_osp_addr;
 
- // Set constants
- const uint8_t payloadsize = 1; // flags
- const uint8_t tid = 0x55; // SETADC
- //if( respsize ) *respsize = 4+0;
+  // Set constants
+  const uint8_t payloadsize = 1; // flags
+  const uint8_t tid = 0x55; // SETADC
+  //if( respsize ) *respsize = AOOSP_TELE_MINSIZE+0;
 
- // Build telegram
- tele->size    = payloadsize+4;
+  // Build telegram
+  tele->data[3] = flags;
+  aoosp_con_head_crc(tele, addr, tid, payloadsize);
 
- tele->data[0] = 0xA0 | BITS_SLICE(addr,6,10);
- tele->data[1] = BITS_SLICE(addr,0,6)<<2 | BITS_SLICE(SIZE2PSI(payloadsize),1,3);
- tele->data[2] = BITS_SLICE(SIZE2PSI(payloadsize),0,1)<<7 | tid;
-
- tele->data[3] = flags;
-
- tele->data[4] = aoosp_crc( tele->data , tele->size - 1 );
-
- return aoresult_ok;
+  return aoresult_ok;
 }
                      
                      
@@ -3903,13 +3929,13 @@ aoresult_t aoosp_send_setadc(uint16_t addr, uint8_t flags) {
   aoosp_tele_t tele;
   aoresult_t   result    = aoresult_ok;
   aoresult_t   con_result= aoresult_ok;
-  aoresult_t   spi_result= aoresult_ok;
+  aoresult_t   lnk_result= aoresult_ok;
 
   // Construct, send and optionally destruct
   if(     result==aoresult_ok ) con_result= aoosp_con_setadc(&tele, addr, flags);
   if( con_result!=aoresult_ok ) result=con_result;
-  if(     result==aoresult_ok ) spi_result= aospi_tx(tele.data,tele.size);
-  if( spi_result!=aoresult_ok ) result= spi_result;
+  if(     result==aoresult_ok ) lnk_result= aospi_tx(tele.data,tele.size);
+  if( lnk_result!=aoresult_ok ) result= lnk_result;
 
   // Log
   #if AOOSP_LOG_ENABLED
@@ -3917,7 +3943,7 @@ aoresult_t aoosp_send_setadc(uint16_t addr, uint8_t flags) {
     Serial.printf("setadc(0x%03X,0x%02X)",addr,flags);
     if( aoosp_loglevel >= aoosp_loglevel_tele ) Serial.printf(" [tele %s]",aoosp_prt_bytes(tele.data,tele.size));
     if( con_result!=aoresult_ok ) Serial.printf(" [constructor ERROR %s]", aoresult_to_str(con_result) );
-      else if( spi_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str((aoresult_t)spi_result) );
+      else if( lnk_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str(lnk_result) );
     Serial.printf("\n" );
   }
   #endif // AOOSP_LOG_ENABLED
@@ -3938,16 +3964,10 @@ static aoresult_t aoosp_con_readi2ccfg(aoosp_tele_t * tele, uint16_t addr, uint8
   // Set constants
   const uint8_t payloadsize = 0;
   const uint8_t tid = 0x56; // READI2CCFG
-  if( respsize ) *respsize = 4+1; // flags:speed
+  if( respsize ) *respsize = AOOSP_TELE_MINSIZE+1; // flags:speed
 
   // Build telegram
-  tele->size    = payloadsize+4;
-
-  tele->data[0] = 0xA0 | BITS_SLICE(addr,6,10);
-  tele->data[1] = BITS_SLICE(addr,0,6)<<2 | BITS_SLICE(SIZE2PSI(payloadsize),1,3);
-  tele->data[2] = BITS_SLICE(SIZE2PSI(payloadsize),0,1)<<7 | tid;
-
-  tele->data[3] = aoosp_crc( tele->data , tele->size - 1 );
+  aoosp_con_head_crc(tele, addr, tid, payloadsize);
 
   return aoresult_ok;
 }
@@ -3957,12 +3977,12 @@ static aoresult_t aoosp_des_readi2ccfg(aoosp_tele_t * tele, uint8_t *flags, uint
   // Set constants
   const uint8_t payloadsize = 1; // flags|speed
   // Check telegram consistency
-  if( tele==0 || flags==0 || speed==0          ) return aoresult_outargnull;
-  if( tele->size!=4+payloadsize                ) return aoresult_osp_size;
-  if( TELEPSI(tele)!=SIZE2PSI(payloadsize)     ) return aoresult_osp_psi;
-  if( BITS_SLICE(tele->data[0],4,8)!=0xA       ) return aoresult_osp_preamble;
-  if( BITS_SLICE(tele->data[2],0,7)!=0x56      ) return aoresult_osp_tid;
-  if( aoosp_crc(tele->data,tele->size)!=0      ) return aoresult_osp_crc;
+  if( tele==0 || flags==0 || speed==0            ) return aoresult_outargnull; else { *flags=0; *speed=0; }
+  if( tele->size!=AOOSP_TELE_MINSIZE+payloadsize ) return aoresult_osp_size;
+  if( TELEPSI(tele)!=SIZE2PSI(payloadsize)       ) return aoresult_osp_psi;
+  if( BITS_SLICE(tele->data[0],4,8)!=0xA         ) return aoresult_osp_preamble;
+  if( BITS_SLICE(tele->data[2],0,7)!=0x56        ) return aoresult_osp_tid;
+  if( aoosp_crc(tele->data,tele->size)!=0        ) return aoresult_osp_crc;
 
   // Get fields
   *flags = BITS_SLICE(tele->data[3],4,8);
@@ -3994,15 +4014,15 @@ aoresult_t aoosp_send_readi2ccfg(uint16_t addr, uint8_t *flags, uint8_t *speed )
   aoosp_tele_t resp;
   aoresult_t   result    = aoresult_ok;
   aoresult_t   con_result= aoresult_ok;
-  aoresult_t   spi_result= aoresult_ok;
+  aoresult_t   lnk_result= aoresult_ok;
   aoresult_t   des_result= aoresult_ok;
 
   // Construct, send and optionally destruct
   if(     result==aoresult_ok ) con_result= aoosp_con_readi2ccfg(&tele,addr,&resp.size);
   if( con_result!=aoresult_ok ) result=con_result;
-  if(     result==aoresult_ok ) spi_result= aospi_txrx(tele.data,tele.size,resp.data,resp.size);
-  if( spi_result!=aoresult_ok ) result= spi_result;
-  if(     result==aoresult_ok ) des_result = aoosp_des_readi2ccfg(&resp, flags, speed);
+  if(     result==aoresult_ok ) lnk_result= aospi_txrx(tele.data,tele.size,resp.data,resp.size);
+  if( lnk_result!=aoresult_ok ) result= lnk_result;
+  if(     result==aoresult_ok ) des_result= aoosp_des_readi2ccfg(&resp, flags, speed);
   if( des_result!=aoresult_ok ) result=des_result;
 
   // Log
@@ -4011,11 +4031,12 @@ aoresult_t aoosp_send_readi2ccfg(uint16_t addr, uint8_t *flags, uint8_t *speed )
     Serial.printf("readi2ccfg(0x%03X)",addr);
     if( aoosp_loglevel >= aoosp_loglevel_tele ) Serial.printf(" [tele %s]",aoosp_prt_bytes(tele.data,tele.size));
     if( con_result!=aoresult_ok ) Serial.printf(" [constructor ERROR %s]", aoresult_to_str(con_result) );
-      else if( spi_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str((aoresult_t)spi_result) );
+      else if( lnk_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str(lnk_result) );
       else if( des_result!=aoresult_ok ) Serial.printf(" [destructor ERROR %s]", aoresult_to_str(des_result) );
     Serial.printf(" ->" );
     if( aoosp_loglevel >= aoosp_loglevel_tele ) Serial.printf(" [resp %s]",aoosp_prt_bytes(resp.data,resp.size));
-    Serial.printf(" flags=0x%02X=%s speed=0x%02X=%d\n", *flags, aoosp_prt_i2ccfg(*flags), *speed, aoosp_prt_i2ccfg_speed(*speed) );
+    if( result==aoresult_ok ) Serial.printf(" flags=0x%02X=%s speed=0x%02X=%d", *flags, aoosp_prt_i2ccfg(*flags), *speed, aoosp_prt_i2ccfg_speed(*speed) );
+    Serial.printf("\n");
   }
   #endif // AOOSP_LOG_ENABLED
 
@@ -4038,18 +4059,11 @@ static aoresult_t aoosp_con_seti2ccfg(aoosp_tele_t * tele, uint16_t addr, uint8_
   // Set constants
   const uint8_t payloadsize = 1; // flags|speed
   const uint8_t tid = 0x57; // SETI2CCFG
-  //if( respsize ) *respsize = 4+0;
+  //if( respsize ) *respsize = AOOSP_TELE_MINSIZE+0;
 
   // Build telegram
-  tele->size    = payloadsize+4;
-
-  tele->data[0] = 0xA0 | BITS_SLICE(addr,6,10);
-  tele->data[1] = BITS_SLICE(addr,0,6)<<2 | BITS_SLICE(SIZE2PSI(payloadsize),1,3);
-  tele->data[2] = BITS_SLICE(SIZE2PSI(payloadsize),0,1)<<7 | tid;
-
   tele->data[3] = flags << 4 | speed;
-
-  tele->data[4] = aoosp_crc( tele->data , tele->size - 1 );
+  aoosp_con_head_crc(tele, addr, tid, payloadsize);
 
   return aoresult_ok;
 }
@@ -4076,13 +4090,13 @@ aoresult_t aoosp_send_seti2ccfg(uint16_t addr, uint8_t flags, uint8_t speed ) {
   aoosp_tele_t tele;
   aoresult_t   result    = aoresult_ok;
   aoresult_t   con_result= aoresult_ok;
-  aoresult_t   spi_result= aoresult_ok;
+  aoresult_t   lnk_result= aoresult_ok;
 
   // Construct, send and optionally destruct
   if(     result==aoresult_ok ) con_result= aoosp_con_seti2ccfg(&tele, addr, flags, speed);
   if( con_result!=aoresult_ok ) result=con_result;
-  if(     result==aoresult_ok ) spi_result= aospi_tx(tele.data,tele.size);
-  if( spi_result!=aoresult_ok ) result= spi_result;
+  if(     result==aoresult_ok ) lnk_result= aospi_tx(tele.data,tele.size);
+  if( lnk_result!=aoresult_ok ) result= lnk_result;
 
   // Log
   #if AOOSP_LOG_ENABLED
@@ -4090,7 +4104,7 @@ aoresult_t aoosp_send_seti2ccfg(uint16_t addr, uint8_t flags, uint8_t speed ) {
     Serial.printf("seti2ccfg(0x%03X,0x%02X,0x%02X)",addr,flags,speed);
     if( aoosp_loglevel >= aoosp_loglevel_tele ) Serial.printf(" [tele %s]",aoosp_prt_bytes(tele.data,tele.size));
     if( con_result!=aoresult_ok ) Serial.printf(" [constructor ERROR %s]", aoresult_to_str(con_result) );
-      else if( spi_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str((aoresult_t)spi_result) );
+      else if( lnk_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str(lnk_result) );
     Serial.printf("\n" );
   }
   #endif // AOOSP_LOG_ENABLED
@@ -4112,18 +4126,11 @@ static aoresult_t aoosp_con_readotp(aoosp_tele_t * tele, uint16_t addr, uint8_t 
   // Set constants
   const uint8_t payloadsize = 1; // otpaddr
   const uint8_t tid = 0x58; // READOTP
-  if( respsize ) *respsize = 4+8; // otp row
+  if( respsize ) *respsize = AOOSP_TELE_MINSIZE+8; // otp row
 
   // Build telegram
-  tele->size    = payloadsize+4;
-
-  tele->data[0] = 0xA0 | BITS_SLICE(addr,6,10);
-  tele->data[1] = BITS_SLICE(addr,0,6)<<2 | BITS_SLICE(SIZE2PSI(payloadsize),1,3);
-  tele->data[2] = BITS_SLICE(SIZE2PSI(payloadsize),0,1)<<7 | tid;
-
   tele->data[3] = otpaddr;
-
-  tele->data[4] = aoosp_crc( tele->data , tele->size - 1 );
+  aoosp_con_head_crc(tele, addr, tid, payloadsize);
 
   return aoresult_ok;
 }
@@ -4133,13 +4140,13 @@ static aoresult_t aoosp_des_readotp(aoosp_tele_t * tele, uint8_t * buf, int size
   // Set constants
   const uint8_t payloadsize = 8; // buf (8 bytes)
   // Check telegram consistency
-  if( tele==0 || buf==0                        ) return aoresult_outargnull;
-  if( tele->size!=4+payloadsize                ) return aoresult_osp_size;
-  if( TELEPSI(tele)!=SIZE2PSI(payloadsize)     ) return aoresult_osp_psi;
-  if( BITS_SLICE(tele->data[0],4,8)!=0xA       ) return aoresult_osp_preamble;
-  if( BITS_SLICE(tele->data[2],0,7)!=0x58      ) return aoresult_osp_tid;
-  if( aoosp_crc(tele->data,tele->size)!=0      ) return aoresult_osp_crc;
-  if( size<1 || size>8                         ) return aoresult_osp_arg;
+  if( tele==0 || buf==0                          ) return aoresult_outargnull; else { memset(buf, 0, size); }
+  if( tele->size!=AOOSP_TELE_MINSIZE+payloadsize ) return aoresult_osp_size;
+  if( TELEPSI(tele)!=SIZE2PSI(payloadsize)       ) return aoresult_osp_psi;
+  if( BITS_SLICE(tele->data[0],4,8)!=0xA         ) return aoresult_osp_preamble;
+  if( BITS_SLICE(tele->data[2],0,7)!=0x58        ) return aoresult_osp_tid;
+  if( aoosp_crc(tele->data,tele->size)!=0        ) return aoresult_osp_crc;
+  if( size<1 || size>8                           ) return aoresult_osp_arg;
 
   // Get fields
   // OSP telegrams are big endian, C byte arrays are little endian, so reverse.
@@ -4177,15 +4184,15 @@ aoresult_t aoosp_send_readotp(uint16_t addr, uint8_t otpaddr, uint8_t * buf, int
   aoosp_tele_t resp;
   aoresult_t   result    = aoresult_ok;
   aoresult_t   con_result= aoresult_ok;
-  aoresult_t   spi_result= aoresult_ok;
+  aoresult_t   lnk_result= aoresult_ok;
   aoresult_t   des_result= aoresult_ok;
 
   // Construct, send and optionally destruct
   if(     result==aoresult_ok ) con_result= aoosp_con_readotp(&tele,addr,otpaddr,&resp.size);
   if( con_result!=aoresult_ok ) result=con_result;
-  if(     result==aoresult_ok ) spi_result= aospi_txrx(tele.data,tele.size,resp.data,resp.size);
-  if( spi_result!=aoresult_ok ) result= spi_result;
-  if(     result==aoresult_ok ) des_result = aoosp_des_readotp(&resp, buf, size);
+  if(     result==aoresult_ok ) lnk_result= aospi_txrx(tele.data,tele.size,resp.data,resp.size);
+  if( lnk_result!=aoresult_ok ) result= lnk_result;
+  if(     result==aoresult_ok ) des_result= aoosp_des_readotp(&resp, buf, size);
   if( des_result!=aoresult_ok ) result=des_result;
 
   // Log
@@ -4194,11 +4201,12 @@ aoresult_t aoosp_send_readotp(uint16_t addr, uint8_t otpaddr, uint8_t * buf, int
     Serial.printf("readotp(0x%03X,0x%02X)",addr,otpaddr);
     if( aoosp_loglevel >= aoosp_loglevel_tele ) Serial.printf(" [tele %s]",aoosp_prt_bytes(tele.data,tele.size));
     if( con_result!=aoresult_ok ) Serial.printf(" [constructor ERROR %s]", aoresult_to_str(con_result) );
-      else if( spi_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str((aoresult_t)spi_result) );
+      else if( lnk_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str(lnk_result) );
       else if( des_result!=aoresult_ok ) Serial.printf(" [destructor ERROR %s]", aoresult_to_str(des_result) );
     Serial.printf(" ->" );
     if( aoosp_loglevel >= aoosp_loglevel_tele ) Serial.printf(" [resp %s]",aoosp_prt_bytes(resp.data,resp.size));
-    Serial.printf(" otp 0x%02X: %s\n", otpaddr, aoosp_prt_bytes(buf,size) );
+    if( result==aoresult_ok ) Serial.printf(" otp 0x%02X: %s", otpaddr, aoosp_prt_bytes(buf,size) );
+    Serial.printf("\n");
   }
   #endif // AOOSP_LOG_ENABLED
 
@@ -4232,20 +4240,13 @@ static aoresult_t aoosp_con_setotp(aoosp_tele_t * tele, uint16_t addr, uint8_t o
   // Set constants
   const uint8_t payloadsize = 8; // 1 for otp target address, 7 for buf
   const uint8_t tid = 0x59; // SETOTP
-  // if( respsize ) *respsize = 4+0; // nothing
+  // if( respsize ) *respsize = AOOSP_TELE_MINSIZE+0; // nothing
 
   // Build telegram
-  tele->size    = payloadsize+4;
-
-  tele->data[0] = 0xA0 | BITS_SLICE(addr,6,10);
-  tele->data[1] = BITS_SLICE(addr,0,6)<<2 | BITS_SLICE(SIZE2PSI(payloadsize),1,3);
-  tele->data[2] = BITS_SLICE(SIZE2PSI(payloadsize),0,1)<<7 | tid;
-
   // OSP telegrams are big endian, C byte arrays are little endian, so reverse
   for( int i=0; i<size; i++ ) tele->data[9-i] = buf[i];
   tele->data[10] = otpaddr;
-
-  tele->data[11] = aoosp_crc( tele->data , tele->size - 1 );
+  aoosp_con_head_crc(tele, addr, tid, payloadsize);
 
   return aoresult_ok;
 }
@@ -4285,21 +4286,22 @@ aoresult_t aoosp_send_setotp(uint16_t addr, uint8_t otpaddr, uint8_t * buf, int 
   aoosp_tele_t tele;
   aoresult_t   result    = aoresult_ok;
   aoresult_t   con_result= aoresult_ok;
-  aoresult_t   spi_result= aoresult_ok;
+  aoresult_t   lnk_result= aoresult_ok;
 
   // Construct, send and optionally destruct
   if(     result==aoresult_ok ) con_result= aoosp_con_setotp(&tele,addr,otpaddr,buf,size);
   if( con_result!=aoresult_ok ) result=con_result;
-  if(     result==aoresult_ok ) spi_result= aospi_tx(tele.data,tele.size);
-  if( spi_result!=aoresult_ok ) result= spi_result;
+  if(     result==aoresult_ok ) lnk_result= aospi_tx(tele.data,tele.size);
+  if( lnk_result!=aoresult_ok ) result= lnk_result;
 
   // Log
   #if AOOSP_LOG_ENABLED
   if( aoosp_loglevel >= aoosp_loglevel_args ) {
-    Serial.printf("setotp(0x%03X,0x%02X,%s)",addr,otpaddr,aoosp_prt_bytes(buf,size) );
+                Serial.printf("setotp(0x%03X,0x%02X,%s)",addr,otpaddr,
+      con_result==aoresult_ok ? aoosp_prt_bytes(buf,size) : "invalid");
     if( aoosp_loglevel >= aoosp_loglevel_tele ) Serial.printf(" [tele %s]",aoosp_prt_bytes(tele.data,tele.size));
     if( con_result!=aoresult_ok ) Serial.printf(" [constructor ERROR %s]", aoresult_to_str(con_result) );
-      else if( spi_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str((aoresult_t)spi_result) );
+      else if( lnk_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str(lnk_result) );
     Serial.printf("\n" );
   }
   #endif // AOOSP_LOG_ENABLED
@@ -4324,19 +4326,12 @@ static aoresult_t aoosp_con_settestdata(aoosp_tele_t * tele, uint16_t addr, uint
   // Set constants
   const uint8_t payloadsize = 2; // data hi, data lo
   const uint8_t tid = 0x5B; // SETTESTDATA
-  //if( respsize ) *respsize = 4+0;
+  //if( respsize ) *respsize = AOOSP_TELE_MINSIZE+0;
 
   // Build telegram
-  tele->size    = payloadsize+4;
-
-  tele->data[0] = 0xA0 | BITS_SLICE(addr,6,10);
-  tele->data[1] = BITS_SLICE(addr,0,6)<<2 | BITS_SLICE(SIZE2PSI(payloadsize),1,3);
-  tele->data[2] = BITS_SLICE(SIZE2PSI(payloadsize),0,1)<<7 | tid;
-
   tele->data[3] = BITS_SLICE(data,8,16);
   tele->data[4] = BITS_SLICE(data,0,8);
-
-  tele->data[5] = aoosp_crc( tele->data , tele->size - 1 );
+  aoosp_con_head_crc(tele, addr, tid, payloadsize);
 
   return aoresult_ok;
 }
@@ -4361,13 +4356,13 @@ aoresult_t aoosp_send_settestdata(uint16_t addr, uint16_t data ) {
   aoosp_tele_t tele;
   aoresult_t   result    = aoresult_ok;
   aoresult_t   con_result= aoresult_ok;
-  aoresult_t   spi_result= aoresult_ok;
+  aoresult_t   lnk_result= aoresult_ok;
 
   // Construct, send and optionally destruct
   if(     result==aoresult_ok ) con_result= aoosp_con_settestdata(&tele, addr, data);
   if( con_result!=aoresult_ok ) result=con_result;
-  if(     result==aoresult_ok ) spi_result= aospi_tx(tele.data,tele.size);
-  if( spi_result!=aoresult_ok ) result= spi_result;
+  if(     result==aoresult_ok ) lnk_result= aospi_tx(tele.data,tele.size);
+  if( lnk_result!=aoresult_ok ) result= lnk_result;
 
   // Log
   #if AOOSP_LOG_ENABLED
@@ -4375,7 +4370,7 @@ aoresult_t aoosp_send_settestdata(uint16_t addr, uint16_t data ) {
     Serial.printf("settestdata(0x%03X,0x%04X)",addr,data);
     if( aoosp_loglevel >= aoosp_loglevel_tele ) Serial.printf(" [tele %s]",aoosp_prt_bytes(tele.data,tele.size));
     if( con_result!=aoresult_ok ) Serial.printf(" [constructor ERROR %s]", aoresult_to_str(con_result) );
-      else if( spi_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str((aoresult_t)spi_result) );
+      else if( lnk_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str(lnk_result) );
     Serial.printf("\n" );
   }
   #endif // AOOSP_LOG_ENABLED
@@ -4396,16 +4391,10 @@ static aoresult_t aoosp_con_readadcdat(aoosp_tele_t * tele, uint16_t addr, uint8
   // Set constants
   const uint8_t payloadsize = 0;
   const uint8_t tid = 0x5C; // READADCDAT
-  if( respsize ) *respsize = 4+2; // data
+  if( respsize ) *respsize = AOOSP_TELE_MINSIZE+2; // data
 
   // Build telegram
-  tele->size    = payloadsize+4;
-
-  tele->data[0] = 0xA0 | BITS_SLICE(addr,6,10);
-  tele->data[1] = BITS_SLICE(addr,0,6)<<2 | BITS_SLICE(SIZE2PSI(payloadsize),1,3);
-  tele->data[2] = BITS_SLICE(SIZE2PSI(payloadsize),0,1)<<7 | tid;
-
-  tele->data[3] = aoosp_crc( tele->data , tele->size - 1 );
+  aoosp_con_head_crc(tele, addr, tid, payloadsize);
 
   return aoresult_ok;
 }
@@ -4415,12 +4404,12 @@ static aoresult_t aoosp_des_readadcdat(aoosp_tele_t * tele, uint16_t *adcdat ) {
   // Set constants
   const uint8_t payloadsize = 2; // adcdat hi, adcdat lo
   // Check telegram consistency
-  if( tele==0 || adcdat==0                     ) return aoresult_outargnull;
-  if( tele->size!=4+payloadsize                ) return aoresult_osp_size;
-  if( TELEPSI(tele)!=SIZE2PSI(payloadsize)     ) return aoresult_osp_psi;
-  if( BITS_SLICE(tele->data[0],4,8)!=0xA       ) return aoresult_osp_preamble;
-  if( BITS_SLICE(tele->data[2],0,7)!=0x5C      ) return aoresult_osp_tid;
-  if( aoosp_crc(tele->data,tele->size)!=0      ) return aoresult_osp_crc;
+  if( tele==0 || adcdat==0                       ) return aoresult_outargnull; else { *adcdat=0; }
+  if( tele->size!=AOOSP_TELE_MINSIZE+payloadsize ) return aoresult_osp_size;
+  if( TELEPSI(tele)!=SIZE2PSI(payloadsize)       ) return aoresult_osp_psi;
+  if( BITS_SLICE(tele->data[0],4,8)!=0xA         ) return aoresult_osp_preamble;
+  if( BITS_SLICE(tele->data[2],0,7)!=0x5C        ) return aoresult_osp_tid;
+  if( aoosp_crc(tele->data,tele->size)!=0        ) return aoresult_osp_crc;
 
   // Get fields
   *adcdat= (tele->data[3] << 8) | (tele->data[4] << 0);
@@ -4452,15 +4441,15 @@ aoresult_t aoosp_send_readadcdat(uint16_t addr, uint16_t *adcdat ) {
   aoosp_tele_t resp;
   aoresult_t   result    = aoresult_ok;
   aoresult_t   con_result= aoresult_ok;
-  aoresult_t   spi_result= aoresult_ok;
+  aoresult_t   lnk_result= aoresult_ok;
   aoresult_t   des_result= aoresult_ok;
 
   // Construct, send and optionally destruct
   if(     result==aoresult_ok ) con_result= aoosp_con_readadcdat(&tele,addr,&resp.size);
   if( con_result!=aoresult_ok ) result=con_result;
-  if(     result==aoresult_ok ) spi_result= aospi_txrx(tele.data,tele.size,resp.data,resp.size);
-  if( spi_result!=aoresult_ok ) result= spi_result;
-  if(     result==aoresult_ok ) des_result = aoosp_des_readadcdat(&resp, adcdat);
+  if(     result==aoresult_ok ) lnk_result= aospi_txrx(tele.data,tele.size,resp.data,resp.size);
+  if( lnk_result!=aoresult_ok ) result= lnk_result;
+  if(     result==aoresult_ok ) des_result= aoosp_des_readadcdat(&resp, adcdat);
   if( des_result!=aoresult_ok ) result=des_result;
 
   // Log
@@ -4469,11 +4458,12 @@ aoresult_t aoosp_send_readadcdat(uint16_t addr, uint16_t *adcdat ) {
     Serial.printf("readadcdat(0x%03X)",addr);
     if( aoosp_loglevel >= aoosp_loglevel_tele ) Serial.printf(" [tele %s]",aoosp_prt_bytes(tele.data,tele.size));
     if( con_result!=aoresult_ok ) Serial.printf(" [constructor ERROR %s]", aoresult_to_str(con_result) );
-      else if( spi_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str((aoresult_t)spi_result) );
+      else if( lnk_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str(lnk_result) );
       else if( des_result!=aoresult_ok ) Serial.printf(" [destructor ERROR %s]", aoresult_to_str(des_result) );
     Serial.printf(" ->" );
     if( aoosp_loglevel >= aoosp_loglevel_tele ) Serial.printf(" [resp %s]",aoosp_prt_bytes(resp.data,resp.size));
-    Serial.printf(" adcdat=0x%04X=%dmV\n", *adcdat, aoosp_prt_adc(*adcdat) );
+    if( result==aoresult_ok ) Serial.printf(" adcdat=0x%04X=%dmV", *adcdat, aoosp_prt_adc(*adcdat) );
+    Serial.printf("\n");
   }
   #endif // AOOSP_LOG_ENABLED
 
@@ -4500,18 +4490,11 @@ static aoresult_t aoosp_con_settestpw(aoosp_tele_t * tele, uint16_t addr, uint64
   // Set constants
   const uint8_t payloadsize = 6; // pw (6 bytes)
   const uint8_t tid = 0x5F; // SETTESTPW
-  // if( respsize ) *respsize = 4+0; // nothing
+  // if( respsize ) *respsize = AOOSP_TELE_MINSIZE+0; // nothing
 
   // Build telegram
-  tele->size    = payloadsize+4;
-
-  tele->data[0] = 0xA0 | BITS_SLICE(addr,6,10);
-  tele->data[1] = BITS_SLICE(addr,0,6)<<2 | BITS_SLICE(SIZE2PSI(payloadsize),1,3);
-  tele->data[2] = BITS_SLICE(SIZE2PSI(payloadsize),0,1)<<7 | tid;
-
   memcpy( &(tele->data[3]), &pw, 6); // 3..8
-
-  tele->data[9] = aoosp_crc( tele->data , tele->size - 1 );
+  aoosp_con_head_crc(tele, addr, tid, payloadsize);
 
   return aoresult_ok;
 }
@@ -4545,13 +4528,13 @@ aoresult_t aoosp_send_settestpw(uint16_t addr, uint64_t pw) {
   aoosp_tele_t tele;
   aoresult_t   result    = aoresult_ok;
   aoresult_t   con_result= aoresult_ok;
-  aoresult_t   spi_result= aoresult_ok;
+  aoresult_t   lnk_result= aoresult_ok;
 
   // Construct, send and optionally destruct
   if(     result==aoresult_ok ) con_result= aoosp_con_settestpw(&tele,addr,pw);
   if( con_result!=aoresult_ok ) result=con_result;
-  if(     result==aoresult_ok ) spi_result= aospi_tx(tele.data,tele.size);
-  if( spi_result!=aoresult_ok ) result= spi_result;
+  if(     result==aoresult_ok ) lnk_result= aospi_tx(tele.data,tele.size);
+  if( lnk_result!=aoresult_ok ) result= lnk_result;
 
   // Log
   #if AOOSP_LOG_ENABLED
@@ -4559,7 +4542,7 @@ aoresult_t aoosp_send_settestpw(uint16_t addr, uint64_t pw) {
     Serial.printf("settestpw(0x%03X,%s)",addr,aoosp_prt_bytes(&pw,6) );
     if( aoosp_loglevel >= aoosp_loglevel_tele ) Serial.printf(" [tele %s]",aoosp_prt_bytes(tele.data,tele.size));
     if( con_result!=aoresult_ok ) Serial.printf(" [constructor ERROR %s]", aoresult_to_str(con_result) );
-      else if( spi_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str((aoresult_t)spi_result) );
+      else if( lnk_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str(lnk_result) );
     Serial.printf("\n" );
   }
   #endif // AOOSP_LOG_ENABLED
@@ -4594,48 +4577,22 @@ aoresult_t aoosp_send_settestpw(uint16_t addr, uint64_t pw) {
 
 
 static aoresult_t aoosp_con_setadc_sr(aoosp_tele_t * tele, uint16_t addr, uint8_t flags, uint8_t * respsize) {
- // Check input parameters
- if( tele==0                ) return aoresult_outargnull;
- if( !AOOSP_ADDR_ISOK(addr) ) return aoresult_osp_addr;
+  // Check input parameters
+  if( tele==0                ) return aoresult_outargnull;
+  if( !AOOSP_ADDR_ISOK(addr) ) return aoresult_osp_addr;
 
- // Set constants
- const uint8_t payloadsize = 1; // flags
- const uint8_t tid = 0x75; // SETADC
- if( respsize ) *respsize = 4+2; // temp,stat
-
- // Build telegram
- tele->size    = payloadsize+4;
-
- tele->data[0] = 0xA0 | BITS_SLICE(addr,6,10);
- tele->data[1] = BITS_SLICE(addr,0,6)<<2 | BITS_SLICE(SIZE2PSI(payloadsize),1,3);
- tele->data[2] = BITS_SLICE(SIZE2PSI(payloadsize),0,1)<<7 | tid;
-
- tele->data[3] = flags;
-
- tele->data[4] = aoosp_crc( tele->data , tele->size - 1 );
-
- return aoresult_ok;
-}
-                     
-        
-static aoresult_t aoosp_des_setadc_sr(aoosp_tele_t * tele, uint8_t * temp, uint8_t * stat) {
   // Set constants
-  const uint8_t payloadsize = 2; // temp, stat 
-  // Check telegram consistency
-  if( tele==0 || stat==0                       ) return aoresult_outargnull;
-  if( tele->size!=4+payloadsize                ) return aoresult_osp_size;
-  if( TELEPSI(tele)!=SIZE2PSI(payloadsize)     ) return aoresult_osp_psi;
-  if( BITS_SLICE(tele->data[0],4,8)!=0xA       ) return aoresult_osp_preamble;
-  if( BITS_SLICE(tele->data[2],0,7)!=0x75      ) return aoresult_osp_tid;
-  if( aoosp_crc(tele->data,tele->size)!=0      ) return aoresult_osp_crc;
+  const uint8_t payloadsize = 1; // flags
+  const uint8_t tid = 0x75; // SETADC
+  if( respsize ) *respsize = AOOSP_TELE_MINSIZE+2; // temp,stat
 
-  // Get fields
-  *temp = tele->data[3];
-  *stat = tele->data[4];
+  // Build telegram
+  tele->data[3] = flags;
+  aoosp_con_head_crc(tele, addr, tid, payloadsize);
 
   return aoresult_ok;
 }
-
+                     
         
 /*!
     @brief  Sends a SETADC_SR telegram and receives a status response.
@@ -4662,15 +4619,15 @@ aoresult_t aoosp_send_setadc_sr(uint16_t addr, uint8_t flags, uint8_t * temp, ui
   aoosp_tele_t resp;
   aoresult_t   result    = aoresult_ok;
   aoresult_t   con_result= aoresult_ok;
-  aoresult_t   spi_result= aoresult_ok;
+  aoresult_t   lnk_result= aoresult_ok;
   aoresult_t   des_result= aoresult_ok;
 
   // Construct, send and optionally destruct
   if(     result==aoresult_ok ) con_result= aoosp_con_setadc_sr(&tele,addr,flags,&resp.size);
   if( con_result!=aoresult_ok ) result=con_result;
-  if(     result==aoresult_ok ) spi_result= aospi_txrx(tele.data,tele.size,resp.data,resp.size);
-  if( spi_result!=aoresult_ok ) result= spi_result;
-  if(     result==aoresult_ok ) des_result = aoosp_des_setadc_sr(&resp, temp, stat);
+  if(     result==aoresult_ok ) lnk_result= aospi_txrx(tele.data,tele.size,resp.data,resp.size);
+  if( lnk_result!=aoresult_ok ) result= lnk_result;
+  if(     result==aoresult_ok ) des_result= aoosp_des_xxx_sr(&resp, 0x75, temp, stat);
   if( des_result!=aoresult_ok ) result=des_result;
 
   // Log
@@ -4679,12 +4636,15 @@ aoresult_t aoosp_send_setadc_sr(uint16_t addr, uint8_t flags, uint8_t * temp, ui
     Serial.printf("setadc_sr(0x%03X,0x%02X)",addr,flags);
     if( aoosp_loglevel >= aoosp_loglevel_tele ) Serial.printf(" [tele %s]",aoosp_prt_bytes(tele.data,tele.size));
     if( con_result!=aoresult_ok ) Serial.printf(" [constructor ERROR %s]", aoresult_to_str(con_result) );
-      else if( spi_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str((aoresult_t)spi_result) );
+      else if( lnk_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str(lnk_result) );
       else if( des_result!=aoresult_ok ) Serial.printf(" [destructor ERROR %s]", aoresult_to_str(des_result) );
     Serial.printf(" ->" );
     if( aoosp_loglevel >= aoosp_loglevel_tele ) Serial.printf(" [resp %s]",aoosp_prt_bytes(resp.data,resp.size));
-    Serial.printf(" temp=0x%02X=%d stat=0x%02X=%s", *temp, aoosp_prt_temp_said(*temp), *stat, aoosp_prt_stat_said(*stat) );
-    Serial.printf(" (%d, %s)\n",  aoosp_prt_temp_rgbi(*temp), aoosp_prt_stat_rgbi(*stat) );
+    if( result==aoresult_ok ) {
+      Serial.printf(" temp=0x%02X=%d stat=0x%02X=%s", *temp, aoosp_prt_temp_said(*temp), *stat, aoosp_prt_stat_said(*stat) );
+      Serial.printf(" (%d, %s)",  aoosp_prt_temp_rgbi(*temp), aoosp_prt_stat_rgbi(*stat) );
+    }
+    Serial.printf("\n");
   }
   #endif // AOOSP_LOG_ENABLED
 
@@ -4718,37 +4678,11 @@ static aoresult_t aoosp_con_settestpw_sr(aoosp_tele_t * tele, uint16_t addr, uin
   // Set constants
   const uint8_t payloadsize = 6; // pw (6 bytes)
   const uint8_t tid = 0x7F; // SETTESTPW_SR
-  if( respsize ) *respsize = 4+2; // temp,stat
+  if( respsize ) *respsize = AOOSP_TELE_MINSIZE+2; // temp,stat
 
   // Build telegram
-  tele->size    = payloadsize+4;
-
-  tele->data[0] = 0xA0 | BITS_SLICE(addr,6,10);
-  tele->data[1] = BITS_SLICE(addr,0,6)<<2 | BITS_SLICE(SIZE2PSI(payloadsize),1,3);
-  tele->data[2] = BITS_SLICE(SIZE2PSI(payloadsize),0,1)<<7 | tid;
-
   memcpy( &(tele->data[3]), &pw, 6); // 3..8
-
-  tele->data[9] = aoosp_crc( tele->data , tele->size - 1 );
-
-  return aoresult_ok;
-}
-
-
-static aoresult_t aoosp_des_settestpw_sr(aoosp_tele_t * tele, uint8_t * temp, uint8_t * stat) {
-  // Set constants
-  const uint8_t payloadsize = 2; // temp, stat
-  // Check telegram consistency
-  if( tele==0 || stat==0                       ) return aoresult_outargnull;
-  if( tele->size!=4+payloadsize                ) return aoresult_osp_size;
-  if( TELEPSI(tele)!=SIZE2PSI(payloadsize)     ) return aoresult_osp_psi;
-  if( BITS_SLICE(tele->data[0],4,8)!=0xA       ) return aoresult_osp_preamble;
-  if( BITS_SLICE(tele->data[2],0,7)!=0x7F      ) return aoresult_osp_tid;
-  if( aoosp_crc(tele->data,tele->size)!=0      ) return aoresult_osp_crc;
-
-  // Get fields
-  *temp = tele->data[3];
-  *stat = tele->data[4];
+  aoosp_con_head_crc(tele, addr, tid, payloadsize);
 
   return aoresult_ok;
 }
@@ -4785,15 +4719,15 @@ aoresult_t aoosp_send_settestpw_sr(uint16_t addr, uint64_t pw, uint8_t * temp, u
   aoosp_tele_t resp;
   aoresult_t   result    = aoresult_ok;
   aoresult_t   con_result= aoresult_ok;
-  aoresult_t   spi_result= aoresult_ok;
+  aoresult_t   lnk_result= aoresult_ok;
   aoresult_t   des_result= aoresult_ok;
 
   // Construct, send and optionally destruct
   if(     result==aoresult_ok ) con_result= aoosp_con_settestpw_sr(&tele,addr,pw,&resp.size);
   if( con_result!=aoresult_ok ) result=con_result;
-  if(     result==aoresult_ok ) spi_result= aospi_txrx(tele.data,tele.size,resp.data,resp.size);
-  if( spi_result!=aoresult_ok ) result= spi_result;
-  if(     result==aoresult_ok ) des_result = aoosp_des_settestpw_sr(&resp, temp, stat);
+  if(     result==aoresult_ok ) lnk_result= aospi_txrx(tele.data,tele.size,resp.data,resp.size);
+  if( lnk_result!=aoresult_ok ) result= lnk_result;
+  if(     result==aoresult_ok ) des_result= aoosp_des_xxx_sr(&resp, 0x7F,temp, stat);
   if( des_result!=aoresult_ok ) result=des_result;
 
   // Log
@@ -4802,12 +4736,15 @@ aoresult_t aoosp_send_settestpw_sr(uint16_t addr, uint64_t pw, uint8_t * temp, u
     Serial.printf("settestpw_sr(0x%03X,%s)",addr,aoosp_prt_bytes(&pw,6) );
     if( aoosp_loglevel >= aoosp_loglevel_tele ) Serial.printf(" [tele %s]",aoosp_prt_bytes(tele.data,tele.size));
     if( con_result!=aoresult_ok ) Serial.printf(" [constructor ERROR %s]", aoresult_to_str(con_result) );
-      else if( spi_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str((aoresult_t)spi_result) );
+      else if( lnk_result!=aoresult_ok ) Serial.printf(" [SPI ERROR %s]", aoresult_to_str(lnk_result) );
       else if( des_result!=aoresult_ok ) Serial.printf(" [destructor ERROR %s]", aoresult_to_str(des_result) );
     Serial.printf(" ->" );
     if( aoosp_loglevel >= aoosp_loglevel_tele ) Serial.printf(" [resp %s]",aoosp_prt_bytes(resp.data,resp.size));
-    Serial.printf(" temp=0x%02X=%d stat=0x%02X=%s", *temp, aoosp_prt_temp_said(*temp), *stat, aoosp_prt_stat_said(*stat) );
-    Serial.printf(" (%d, %s)\n",  aoosp_prt_temp_rgbi(*temp), aoosp_prt_stat_rgbi(*stat) );
+    if( result==aoresult_ok ) {
+      Serial.printf(" temp=0x%02X=%d stat=0x%02X=%s", *temp, aoosp_prt_temp_said(*temp), *stat, aoosp_prt_stat_said(*stat) );
+      Serial.printf(" (%d, %s)",  aoosp_prt_temp_rgbi(*temp), aoosp_prt_stat_rgbi(*stat) );
+    }
+    Serial.printf("\n");
   }
   #endif // AOOSP_LOG_ENABLED
 

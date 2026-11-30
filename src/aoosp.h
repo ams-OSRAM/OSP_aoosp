@@ -22,8 +22,11 @@
 #define _AOOSP_H_
 
 
+#include <stdint.h> // for uint64_t
+
+
 // Identifies lib version
-#define AOOSP_VERSION "0.10.0"
+#define AOOSP_VERSION "0.11.0"
 
 
 // Include the (headers of the) modules of this app

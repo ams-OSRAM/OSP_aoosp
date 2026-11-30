@@ -1,6 +1,6 @@
 // aoosp_crc.h - computes CRC for OSP telegrams
 /*****************************************************************************
- * Copyright 2024 by ams OSRAM AG                                            *
+ * Copyright 2024-2026 by ams OSRAM AG                                       *
  * All rights are reserved.                                                  *
  *                                                                           *
  * IMPORTANT - PLEASE READ CAREFULLY BEFORE COPYING, INSTALLING OR USING     *
@@ -22,7 +22,7 @@
 #define _AOOSP_CRC_H_
 
 
-#include <stdint.h>
+#include <stdint.h> // for uint8_t
 
 
 // Returns OSP CRC of the size bytes in buf
